@@ -95,8 +95,8 @@ by `config.py` into `app.config`. A product overrides only those it decides.
 | `ZENODO_COMMUNITY` | empty | A Zenodo community each deposit asks to join. Its curators accept or decline each request. |
 | `ZENODO_ACCESS_RIGHT` | `open` | `open`, or `closed` for records whose files only their owner sees on Zenodo. |
 
-A publication makes several calls inside the user's request, so keep the
-sum of its timeouts under the worker's (gunicorn, nginx).
+Each timeout bounds one call, not a publication. See below for what that
+means for the worker and the proxy in front of the hub.
 
 The generic layer names no product. A hub that wants its records found
 together, or under its own community, says so in its own
@@ -132,6 +132,17 @@ with a doubling pause, and a `Retry-After` of up to ten seconds is obeyed. A
 POST never is: a second create is a second deposition, and a second publish
 may be a second DOI. A read that timed out is not either, since it already
 waited as long as the hub will.
+
+These bound each call, not a publication, which still runs inside the
+user's request. A first publication is a create, an upload, a publish and
+two reads, for the DOI and the concept DOI, so with the defaults it can wait
+about four minutes before any retry: four calls of 5 + 30 s and an upload of
+5 + 90 s. A gunicorn or nginx timeout of 120 s cuts that short, and a worker
+killed after the publish leaves a DOI minted on Zenodo that the hub never
+stored. Until publications run as background jobs, a product either raises
+the worker's and the proxy's timeouts for the routes that publish above that
+sum, or lowers these settings to fit, knowing that a publish that times out
+may still have been accepted.
 
 Every failure is a `ZenodoError`. Each carries `user_message`, a sentence a
 page or an API response can show, and `http_status`, the status a route of

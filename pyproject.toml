@@ -95,8 +95,10 @@ ZENODO_API_URL = ""
 ZENODO_ALLOW_PRODUCTION = false
 # Seconds to wait for Zenodo to accept a connection.
 ZENODO_CONNECT_TIMEOUT = 5
-# Seconds to wait for Zenodo's answer to any call but the upload. Keep the
-# sum of a publication's calls under the worker timeout (gunicorn, nginx).
+# Seconds to wait for Zenodo's answer to any call but the upload. Each
+# timeout bounds one call, and a publication makes several inside the
+# user's request: with these defaults close to four minutes, retries aside,
+# which a 120 s gunicorn or nginx cuts short (see the README).
 ZENODO_READ_TIMEOUT = 30
 # Seconds to wait for Zenodo's answer once the ZIP is sent. Zenodo checks
 # the file before it answers, so this grows with the largest dataset.
