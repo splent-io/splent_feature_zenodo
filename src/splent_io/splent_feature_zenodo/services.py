@@ -1,8 +1,8 @@
 import logging
 import os
+import time
 
 import requests
-from flask import Response, jsonify
 
 from splent_io.splent_feature_dataset.models import DataSet
 
@@ -10,6 +10,11 @@ logger = logging.getLogger(__name__)
 
 # Mirrors the width of ds_meta_data.dataset_concept_doi.
 CONCEPT_DOI_MAX_LENGTH = 120
+
+# How long a health answer is reused. Long enough that a page polling it
+# costs Zenodo one request a minute per worker, short enough that a user who
+# waits for Zenodo to come back is not told it is down for long after.
+HEALTH_TTL_SECONDS = 60
 
 
 class ZenodoUnavailableError(Exception):
@@ -24,11 +29,18 @@ class ZenodoService:
     # feature) can catch it without importing this feature.
     UnavailableError = ZenodoUnavailableError
 
+    # Answers of health(), shared by every instance of the process: the
+    # service locator builds a new one on each access.
+    _health_cache: dict = {}
+
     def __init__(self):
         self.ZENODO_ACCESS_TOKEN = self.get_zenodo_access_token()
         self.ZENODO_API_URL = self.get_zenodo_url()
-        self.headers = {"Content-Type": "application/json"}
-        self.params = {"access_token": self.ZENODO_ACCESS_TOKEN}
+        # The token travels in a header, never in the query string: a URL
+        # ends up in exception messages, tracebacks and proxy logs, and with
+        # it a credential that can edit every record of the hub's account.
+        self.auth_headers = {"Authorization": f"Bearer {self.ZENODO_ACCESS_TOKEN}"}
+        self.headers = {"Content-Type": "application/json", **self.auth_headers}
 
     def get_zenodo_url(self):
         """The deposition API: ZENODO_API_URL, else Zenodo in production and
@@ -83,98 +95,40 @@ class ZenodoService:
             f"Error details: {error_payload}"
         )
 
-    def test_connection(self) -> bool:
-        """
-        Test the connection with Zenodo.
+    def is_configured(self) -> bool:
+        """Whether the hub has a token to talk to Zenodo with."""
+        return bool(self.ZENODO_ACCESS_TOKEN)
 
-        Returns:
-            bool: True if the connection is successful, False otherwise.
+    def health(self) -> bool:
+        """Whether Zenodo answers and accepts the hub's token, read only.
+
+        One GET of the deposition list, a page of one, so checking never
+        writes to the account: uvlhub's check created and deleted a real
+        deposition each time a user opened the retry dialog. The answer is
+        reused for HEALTH_TTL_SECONDS.
         """
-        try:
-            response = requests.get(
-                self.ZENODO_API_URL, params=self.params, headers=self.headers
-            )
-        except requests.RequestException:
+        if not self.is_configured():
             return False
-        return response.status_code == 200
-
-    def test_full_connection(self) -> Response:
-        """
-        Test the connection with Zenodo by creating a deposition, uploading an empty test file, and deleting the
-        deposition.
-
-        Returns:
-            bool: True if the connection, upload, and deletion are successful, False otherwise.
-        """
-
-        success = True
-
-        # Create a test file
-        working_dir = os.getenv("WORKING_DIR", "")
-        file_path = os.path.join(working_dir, "test_file.txt")
-        with open(file_path, "w") as f:
-            f.write("This is a test file with some content.")
-
-        messages = []  # List to store messages
-
-        # Step 1: Create a deposition on Zenodo
-        data = {
-            "metadata": {
-                "title": "Test Deposition",
-                "upload_type": "dataset",
-                "description": "This is a test deposition created via Zenodo API",
-                "creators": [{"name": "John Doe"}],
-            }
-        }
-
-        response = requests.post(
-            self.ZENODO_API_URL, json=data, params=self.params, headers=self.headers
-        )
-
-        if response.status_code != 201:
-            return jsonify(
-                {
-                    "success": False,
-                    "messages": (
-                        f"Failed to create test deposition on Zenodo. "
-                        f"Response code: {response.status_code}, {response.json()}"
-                    ),
-                }
+        key = (self.ZENODO_API_URL, self.ZENODO_ACCESS_TOKEN)
+        now = time.monotonic()
+        cached = self._health_cache.get(key)
+        if cached and now - cached[0] < HEALTH_TTL_SECONDS:
+            return cached[1]
+        try:
+            response = self._request(
+                "GET",
+                self.ZENODO_API_URL,
+                "Zenodo is currently unavailable.",
+                params={"size": 1},
+                headers=self.headers,
             )
-
-        deposition_id = response.json()["id"]
-
-        # Step 2: Upload an empty file to the deposition
-        data = {"name": "test_file.txt"}
-        files = {"file": open(file_path, "rb")}
-        publish_url = f"{self.ZENODO_API_URL}/{deposition_id}/files"
-        response = requests.post(
-            publish_url, params=self.params, data=data, files=files
-        )
-        files["file"].close()  # Close the file after uploading
-
-        logger.info(f"Publish URL: {publish_url}")
-        logger.info(f"Params: {self.params}")
-        logger.info(f"Data: {data}")
-        logger.info(f"Files: {files}")
-        logger.info(f"Response Status Code: {response.status_code}")
-        logger.info(f"Response Content: {response.content}")
-
-        if response.status_code != 201:
-            messages.append(
-                f"Failed to upload test file to Zenodo. Response code: {response.status_code}"
-            )
-            success = False
-
-        # Step 3: Delete the deposition
-        response = requests.delete(
-            f"{self.ZENODO_API_URL}/{deposition_id}", params=self.params
-        )
-
-        if os.path.exists(file_path):
-            os.remove(file_path)
-
-        return jsonify({"success": success, "messages": messages})
+            healthy = response.status_code == 200
+        except ZenodoUnavailableError:
+            healthy = False
+        if not healthy:
+            logger.warning("[ZENODO] Health check failed for %s", self.ZENODO_API_URL)
+        self._health_cache[key] = (now, healthy)
+        return healthy
 
     def build_metadata(
         self, dataset: DataSet, anonymous: bool = False, version: str = None
@@ -286,7 +240,6 @@ class ZenodoService:
             "POST",
             self.ZENODO_API_URL,
             "Zenodo is currently unavailable.",
-            params=self.params,
             json=data,
             headers=self.headers,
         )
@@ -312,9 +265,9 @@ class ZenodoService:
                 "POST",
                 upload_url,
                 "Zenodo is currently unavailable.",
-                params=self.params,
                 data=data,
                 files=files,
+                headers=self.auth_headers,
             )
 
         if response.status_code != 201:
@@ -347,12 +300,10 @@ class ZenodoService:
             "POST",
             publish_url,
             "Zenodo is currently unavailable.",
-            params=self.params,
             headers=self.headers,
         )
 
         logger.info(f"Zenodo publish response code: {response.status_code}")
-        logger.info(f"Zenodo publish response body: {response.text}")
 
         self._raise_for_zenodo_response(
             response,
@@ -380,7 +331,6 @@ class ZenodoService:
             "POST",
             edit_url,
             "Zenodo is currently unavailable.",
-            params=self.params,
             headers=self.headers,
         )
         self._raise_for_zenodo_response(
@@ -398,7 +348,6 @@ class ZenodoService:
             "PUT",
             update_url,
             "Zenodo is currently unavailable.",
-            params=self.params,
             json=data,
             headers=self.headers,
         )
@@ -429,7 +378,6 @@ class ZenodoService:
             "GET",
             deposition_url,
             "Zenodo is currently unavailable.",
-            params=self.params,
             headers=self.headers,
         )
         self._raise_for_zenodo_response(
@@ -520,7 +468,6 @@ class ZenodoService:
             "POST",
             url,
             "Zenodo is currently unavailable.",
-            params=self.params,
             headers=self.headers,
         )
         self._raise_for_zenodo_response(
@@ -547,7 +494,6 @@ class ZenodoService:
             "GET",
             files_url,
             "Zenodo is currently unavailable.",
-            params=self.params,
             headers=self.headers,
         )
         if response.status_code != 200:
@@ -563,7 +509,7 @@ class ZenodoService:
                 "DELETE",
                 f"{files_url}/{file_id}",
                 "Zenodo is currently unavailable.",
-                params=self.params,
+                headers=self.auth_headers,
             )
             if del_response.status_code not in (200, 204):
                 logger.warning(
@@ -577,7 +523,6 @@ class ZenodoService:
             "PUT",
             url,
             "Zenodo is currently unavailable.",
-            params=self.params,
             json={"metadata": metadata},
             headers=self.headers,
         )
@@ -587,4 +532,3 @@ class ZenodoService:
             failure_message="Failed to update metadata on new version draft",
             unavailable_message="Zenodo is currently unavailable.",
         )
-

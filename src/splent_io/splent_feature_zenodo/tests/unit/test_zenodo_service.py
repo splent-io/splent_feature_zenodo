@@ -12,6 +12,14 @@ from splent_io.splent_feature_zenodo.services import (
 )
 
 
+@pytest.fixture(autouse=True)
+def zenodo_settings(monkeypatch):
+    """A token, the sandbox, and no health answer left by another test."""
+    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
+    monkeypatch.delenv("ZENODO_API_URL", raising=False)
+    monkeypatch.setattr(ZenodoService, "_health_cache", {})
+
+
 def _dataset(authors=None, tags=None, pub_type_value="journalarticle"):
     publication_type = SimpleNamespace(value=pub_type_value) if pub_type_value else None
     meta = SimpleNamespace(
@@ -101,20 +109,6 @@ def test_create_new_deposition_raises_on_client_error(mock_request):
 
     with pytest.raises(Exception):
         ZenodoService().create_new_deposition(_dataset())
-
-
-@patch("splent_io.splent_feature_zenodo.services.requests.get")
-def test_test_connection_is_true_on_200(mock_get):
-    mock_get.return_value = SimpleNamespace(status_code=200)
-
-    assert ZenodoService().test_connection() is True
-
-
-@patch("splent_io.splent_feature_zenodo.services.requests.get")
-def test_test_connection_is_false_on_network_error(mock_get):
-    mock_get.side_effect = requests.RequestException("boom")
-
-    assert ZenodoService().test_connection() is False
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
@@ -320,3 +314,85 @@ def test_build_metadata_adds_no_provenance_note_for_a_web_upload():
     dataset.ds_meta_data.api_publisher_user_id = None
 
     assert "notes" not in ZenodoService().build_metadata(dataset)
+
+
+# --- Credentials ----------------------------------------------------------
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_the_token_travels_in_a_bearer_header_and_never_in_the_url(mock_request):
+    # A URL ends up in exception messages and proxy logs; with uvlhub's
+    # ?access_token= it carried a credential that edits every record.
+    mock_request.return_value = _response(200, {"id": 9, "doi": "10.5072/zenodo.9"})
+
+    ZenodoService().get_deposition(9)
+
+    _, url = mock_request.call_args.args
+    kwargs = mock_request.call_args.kwargs
+    assert "secret-token" not in url
+    assert "access_token" not in (kwargs.get("params") or {})
+    assert kwargs["headers"]["Authorization"] == "Bearer secret-token"
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_the_upload_is_authenticated_without_a_json_content_type(
+    mock_request, tmp_path
+):
+    zip_path = tmp_path / "dataset.zip"
+    zip_path.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    mock_request.return_value = _response(201, {"id": 9})
+
+    ZenodoService().upload_zip(_dataset(), 9, str(zip_path))
+
+    headers = mock_request.call_args.kwargs["headers"]
+    assert headers == {"Authorization": "Bearer secret-token"}
+
+
+# --- Health ---------------------------------------------------------------
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_health_is_a_single_read(mock_request):
+    mock_request.return_value = _response(200, [])
+
+    assert ZenodoService().health() is True
+
+    method, url = mock_request.call_args.args
+    assert method == "GET"
+    assert url.endswith("/api/deposit/depositions")
+    assert mock_request.call_args.kwargs["params"] == {"size": 1}
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_health_is_false_when_zenodo_refuses_the_token(mock_request):
+    mock_request.return_value = _response(401, {"message": "bad token"})
+
+    assert ZenodoService().health() is False
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_health_is_false_on_a_network_error(mock_request):
+    mock_request.side_effect = requests.ConnectionError("boom")
+
+    assert ZenodoService().health() is False
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_health_asks_nothing_without_a_token(mock_request, monkeypatch):
+    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "")
+
+    assert ZenodoService().is_configured() is False
+    assert ZenodoService().health() is False
+    mock_request.assert_not_called()
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_health_reuses_its_answer(mock_request):
+    # Every instance shares it: the service locator builds a new one on each
+    # access, and the retry dialog asks every time it opens.
+    mock_request.return_value = _response(200, [])
+
+    assert ZenodoService().health() is True
+    assert ZenodoService().health() is True
+
+    assert mock_request.call_count == 1

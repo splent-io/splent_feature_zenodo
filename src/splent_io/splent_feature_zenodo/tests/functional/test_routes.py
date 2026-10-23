@@ -2,8 +2,6 @@
 
 from unittest.mock import patch
 
-from flask import jsonify
-
 from splent_io.splent_feature_zenodo.services import ZenodoService
 
 
@@ -13,7 +11,7 @@ def test_connection_test_requires_login(test_client):
     assert "/login" in response.location
 
 
-def test_connection_test_for_a_signed_in_user(test_client):
+def _sign_in(test_client):
     from splent_io.splent_feature_auth.repositories import UserRepository
 
     with test_client.application.app_context():
@@ -24,14 +22,57 @@ def test_connection_test_for_a_signed_in_user(test_client):
         "/login", data={"email": "ada@example.com", "password": "secret-123456"}
     )
 
-    with patch.object(
-        ZenodoService,
-        "test_full_connection",
-        return_value=jsonify({"success": True, "messages": []}),
-    ):
+
+def test_connection_test_for_a_signed_in_user(test_client, monkeypatch):
+    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
+    _sign_in(test_client)
+
+    with patch.object(ZenodoService, "health", return_value=True) as health:
         response = test_client.get("/zenodo/test")
 
     assert response.get_json() == {"success": True, "messages": []}
+    health.assert_called_once()
+
+
+def test_connection_test_reports_zenodo_down(test_client, monkeypatch):
+    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
+    _sign_in(test_client)
+
+    with patch.object(ZenodoService, "health", return_value=False):
+        response = test_client.get("/zenodo/test")
+
+    assert response.get_json() == {
+        "success": False,
+        "messages": ["Zenodo is currently unavailable."],
+    }
+
+
+def test_connection_test_without_a_token_asks_nothing(test_client, monkeypatch):
+    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "")
+    _sign_in(test_client)
+
+    with patch.object(ZenodoService, "health") as health:
+        response = test_client.get("/zenodo/test")
+
+    assert response.get_json()["success"] is False
+    assert "not set up" in response.get_json()["messages"][0]
+    health.assert_not_called()
+
+
+def test_the_connection_test_writes_nothing_to_zenodo(test_client, monkeypatch):
+    # uvlhub's version created, filled and deleted a real deposition with the
+    # hub's token each time the retry dialog opened.
+    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
+    monkeypatch.setattr(ZenodoService, "_health_cache", {})
+    _sign_in(test_client)
+
+    with patch(
+        "splent_io.splent_feature_zenodo.services.requests.request"
+    ) as mock_request:
+        mock_request.return_value.status_code = 200
+        test_client.get("/zenodo/test")
+
+    assert [call.args[0] for call in mock_request.call_args_list] == ["GET"]
 
 
 def test_the_api_url_follows_the_environment(monkeypatch):
