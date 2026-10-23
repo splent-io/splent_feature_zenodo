@@ -15,9 +15,14 @@ import os
 logger = logging.getLogger(__name__)
 
 
-def _seconds(name: str, default: float) -> float:
+def _text(raw) -> str:
+    """The value without surrounding blanks, empty when it is not set."""
+    return (raw or "").strip()
+
+
+def _seconds(name: str, raw, default: float) -> float:
     """A positive number of seconds, or the default when it is not one."""
-    raw = (os.getenv(name) or "").strip()
+    raw = _text(raw)
     if not raw:
         return default
     try:
@@ -32,9 +37,9 @@ def _seconds(name: str, default: float) -> float:
     return value
 
 
-def _count(name: str, default: int) -> int:
+def _count(name: str, raw, default: int) -> int:
     """A whole number from zero up, or the default when it is not one."""
-    raw = (os.getenv(name) or "").strip()
+    raw = _text(raw)
     if not raw:
         return default
     try:
@@ -47,32 +52,42 @@ def _count(name: str, default: int) -> int:
     return value
 
 
-def _flag(name: str) -> bool:
+def _flag(raw) -> bool:
     """True only for an explicit yes: 1, true, yes or on."""
-    return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
+    return _text(raw).lower() in ("1", "true", "yes", "on")
 
 
-def _list(name: str) -> list[str]:
+def _list(raw) -> list[str]:
     """A comma separated list, without blanks."""
-    raw = os.getenv(name) or ""
-    return [item.strip() for item in raw.split(",") if item.strip()]
+    return [item.strip() for item in (raw or "").split(",") if item.strip()]
 
 
 def read_settings() -> dict:
-    """Every setting of this feature, parsed from the environment."""
+    """Every setting of this feature, parsed from the environment.
+
+    Each variable is named in an os.getenv call of its own: that is how
+    feature:contract finds what a feature reads.
+    """
     return {
-        "ZENODO_ACCESS_TOKEN": (os.getenv("ZENODO_ACCESS_TOKEN") or "").strip(),
-        "ZENODO_API_URL": (os.getenv("ZENODO_API_URL") or "").strip(),
-        "ZENODO_ALLOW_PRODUCTION": _flag("ZENODO_ALLOW_PRODUCTION"),
-        "ZENODO_CONNECT_TIMEOUT": _seconds("ZENODO_CONNECT_TIMEOUT", 5),
-        "ZENODO_READ_TIMEOUT": _seconds("ZENODO_READ_TIMEOUT", 30),
-        "ZENODO_UPLOAD_TIMEOUT": _seconds("ZENODO_UPLOAD_TIMEOUT", 90),
-        "ZENODO_MAX_RETRIES": _count("ZENODO_MAX_RETRIES", 2),
-        "ZENODO_KEYWORDS": _list("ZENODO_KEYWORDS"),
-        "ZENODO_COMMUNITY": (os.getenv("ZENODO_COMMUNITY") or "").strip(),
-        "ZENODO_ACCESS_RIGHT": (
-            (os.getenv("ZENODO_ACCESS_RIGHT") or "").strip().lower() or "open"
+        "ZENODO_ACCESS_TOKEN": _text(os.getenv("ZENODO_ACCESS_TOKEN")),
+        "ZENODO_API_URL": _text(os.getenv("ZENODO_API_URL")),
+        "ZENODO_ALLOW_PRODUCTION": _flag(os.getenv("ZENODO_ALLOW_PRODUCTION")),
+        "ZENODO_CONNECT_TIMEOUT": _seconds(
+            "ZENODO_CONNECT_TIMEOUT", os.getenv("ZENODO_CONNECT_TIMEOUT"), 5
         ),
+        "ZENODO_READ_TIMEOUT": _seconds(
+            "ZENODO_READ_TIMEOUT", os.getenv("ZENODO_READ_TIMEOUT"), 30
+        ),
+        "ZENODO_UPLOAD_TIMEOUT": _seconds(
+            "ZENODO_UPLOAD_TIMEOUT", os.getenv("ZENODO_UPLOAD_TIMEOUT"), 90
+        ),
+        "ZENODO_MAX_RETRIES": _count(
+            "ZENODO_MAX_RETRIES", os.getenv("ZENODO_MAX_RETRIES"), 2
+        ),
+        "ZENODO_KEYWORDS": _list(os.getenv("ZENODO_KEYWORDS")),
+        "ZENODO_COMMUNITY": _text(os.getenv("ZENODO_COMMUNITY")),
+        "ZENODO_ACCESS_RIGHT": _text(os.getenv("ZENODO_ACCESS_RIGHT")).lower()
+        or "open",
     }
 
 

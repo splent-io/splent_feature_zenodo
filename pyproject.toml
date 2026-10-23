@@ -37,7 +37,7 @@ description = "Zenodo deposition client: publishes a hub's datasets and gets the
 archetype = "light"
 
 [tool.splent.contract.provides]
-routes     = ["/zenodo", "/zenodo/test"]
+routes     = ["/zenodo/test"]
 blueprints = ["zenodo_bp"]
 models     = []
 commands   = []
@@ -49,12 +49,12 @@ docker     = []
 
 [tool.splent.contract.requires]
 features = ["auth", "dataset"]
-env_vars = ["FLASK_ENV", "SPLENT_ENV", "WORKING_DIR", "ZENODO_ACCESS_TOKEN", "ZENODO_API_URL"]
+env_vars = ["ZENODO_ACCESS_RIGHT", "ZENODO_ACCESS_TOKEN", "ZENODO_ALLOW_PRODUCTION", "ZENODO_API_URL", "ZENODO_COMMUNITY", "ZENODO_CONNECT_TIMEOUT", "ZENODO_KEYWORDS", "ZENODO_MAX_RETRIES", "ZENODO_READ_TIMEOUT", "ZENODO_UPLOAD_TIMEOUT"]
 signals  = []
 
 [tool.splent.contract.extensible]
 services  = ["ZenodoService"]
-templates = ["zenodo/index.html"]
+templates = []
 models    = []
 hooks     = []
 routes    = true
