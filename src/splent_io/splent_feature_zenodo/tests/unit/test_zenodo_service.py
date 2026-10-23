@@ -883,7 +883,7 @@ def test_the_errors_are_reachable_through_the_service():
     assert ZenodoService.ValidationError is ZenodoValidationError
 
 
-# --- Sandbox outside production --------------------------------------------
+# --- The sandbox, and production Zenodo only when allowed ------------------
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
@@ -933,14 +933,45 @@ def test_the_production_api_can_be_allowed_outside_production(
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
-def test_in_production_the_production_api_needs_no_permission(
+def test_in_production_the_production_api_still_needs_permission(
+    mock_request, monkeypatch
+):
+    # product:build writes SPLENT_ENV=prod into every deploy, a staging
+    # server's included, so the profile alone cannot say this hub publishes
+    # the real records.
+    monkeypatch.setenv("SPLENT_ENV", "prod")
+    service = ZenodoService()
+
+    with pytest.raises(ZenodoConfigurationError, match="ZENODO_ALLOW_PRODUCTION"):
+        service.get_deposition(9)
+
+    assert service.is_configured() is False
+    mock_request.assert_not_called()
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_in_production_the_allowed_default_is_production_zenodo(
     mock_request, monkeypatch
 ):
     monkeypatch.setenv("SPLENT_ENV", "prod")
+    monkeypatch.setenv("ZENODO_ALLOW_PRODUCTION", "true")
     mock_request.return_value = _response(200, {"id": 9})
 
     assert ZenodoService().get_deposition(9) == {"id": 9}
     assert mock_request.call_args.args[1].startswith("https://zenodo.org/")
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_in_production_the_sandbox_needs_no_permission(mock_request, monkeypatch):
+    # What a staging server built as production does instead.
+    monkeypatch.setenv("SPLENT_ENV", "prod")
+    monkeypatch.setenv(
+        "ZENODO_API_URL", "https://sandbox.zenodo.org/api/deposit/depositions"
+    )
+    mock_request.return_value = _response(200, {"id": 9})
+
+    assert ZenodoService().get_deposition(9) == {"id": 9}
+    assert mock_request.call_args.args[1].startswith("https://sandbox.zenodo.org/")
 
 
 def test_the_placeholder_token_is_no_token(monkeypatch):

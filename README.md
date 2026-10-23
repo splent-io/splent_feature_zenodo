@@ -54,12 +54,24 @@ With `ZENODO_API_URL` empty, the API is production Zenodo in production and
 the sandbox anywhere else. Production is what the framework calls production:
 `SPLENT_ENV`, then `FLASK_ENV`.
 
-A production URL outside production is refused before anything is sent,
-with a `ZenodoConfigurationError` that says how to proceed, unless
-`ZENODO_ALLOW_PRODUCTION` is true. A Zenodo DOI is permanent, and a test run
-once minted three: reaching production from a laptop, a CI job or a staging
-server has to be a decision, not a URL copied from a production `.env`.
-`is_configured()` and `health()` answer False in that case too.
+Production Zenodo is refused before anything is sent, with a
+`ZenodoConfigurationError` that says how to proceed, unless
+`ZENODO_ALLOW_PRODUCTION` is true, and that holds in production too.
+`is_configured()` and `health()` answer False in that case. A Zenodo DOI is
+permanent, and a test run once minted three, so reaching production Zenodo
+has to be a decision of the deployment that makes it, not a default or a
+URL. The profile cannot make it: `product:build` writes `SPLENT_ENV=prod`
+into every deploy, so a staging server runs as production as well.
+
+- The deployment that publishes the hub's real records sets
+  `ZENODO_ALLOW_PRODUCTION=true` in its own `.env`. Not in the product's
+  `[tool.splent.config]`, which every build of the product reads, the
+  staging one included.
+- A staging server sets `ZENODO_API_URL` to
+  `https://sandbox.zenodo.org/api/deposit/depositions`, with a sandbox
+  token. When it starts from a copy of the production `.env`, it also sets
+  `ZENODO_ALLOW_PRODUCTION` back to `false` and drops the production token:
+  the flag travels with the copy, and nothing in the code can tell.
 
 The test suite closes the HTTP transport for every test that is not browser
 driven (`tests/conftest.py`), so no test can reach Zenodo, whatever it
@@ -74,7 +86,7 @@ by `config.py` into `app.config`. A product overrides only those it decides.
 |---|---|---|
 | `ZENODO_ACCESS_TOKEN` | `<SET>` | The token above. Without one nothing is sent. |
 | `ZENODO_API_URL` | empty | The deposition API. Empty means production in production and the sandbox anywhere else. |
-| `ZENODO_ALLOW_PRODUCTION` | `false` | Lets a hub outside production reach production Zenodo. |
+| `ZENODO_ALLOW_PRODUCTION` | `false` | Lets the hub reach production Zenodo, in production too. Only in the `.env` of the deployment that publishes real records. |
 | `ZENODO_CONNECT_TIMEOUT` | `5` | Seconds to wait for Zenodo to accept a connection. |
 | `ZENODO_READ_TIMEOUT` | `30` | Seconds to wait for an answer to any call but the upload. |
 | `ZENODO_UPLOAD_TIMEOUT` | `90` | Seconds to wait for the answer once the ZIP is sent. Zenodo checks the file first, so it grows with the largest dataset. |

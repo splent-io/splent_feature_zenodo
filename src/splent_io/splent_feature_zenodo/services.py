@@ -223,7 +223,8 @@ class ZenodoService:
     def get_zenodo_url(self):
         """The deposition API: ZENODO_API_URL, else Zenodo in production and
         its sandbox anywhere else (SPLENT_ENV, then FLASK_ENV, as the
-        framework reads them)."""
+        framework reads them). Production Zenodo is still refused without
+        ZENODO_ALLOW_PRODUCTION (see _refusal)."""
         explicit = self.settings["ZENODO_API_URL"]
         if explicit:
             return explicit
@@ -240,24 +241,25 @@ class ZenodoService:
     def _refusal(self) -> str | None:
         """Why nothing may be sent to Zenodo, or None when nothing stops it.
 
-        Outside production the production API is refused unless
-        ZENODO_ALLOW_PRODUCTION says otherwise. A DOI minted there is
-        permanent, and a test run once minted three, so reaching it from a
-        laptop, a CI job or a staging server has to be a decision rather
-        than a URL copied from a production .env.
+        The production API is refused unless ZENODO_ALLOW_PRODUCTION says
+        otherwise, in production too. A DOI minted there is permanent, and a
+        test run once minted three. The profile cannot tell the hub that
+        publishes the real records from a staging server: product:build
+        writes SPLENT_ENV=prod into every deploy it makes. So the deployment
+        that publishes real DOIs says so, and a laptop, a CI job or a staging
+        server never reaches production Zenodo through a default or a URL
+        alone.
         """
         if not self.ZENODO_ACCESS_TOKEN:
             return "ZENODO_ACCESS_TOKEN is not set, so nothing is sent to Zenodo."
         host = (urlsplit(self.ZENODO_API_URL).hostname or "").lower()
-        if (
-            host in PRODUCTION_HOSTS
-            and not self._in_production()
-            and not self.settings["ZENODO_ALLOW_PRODUCTION"]
-        ):
+        if host in PRODUCTION_HOSTS and not self.settings["ZENODO_ALLOW_PRODUCTION"]:
+            where = "in production" if self._in_production() else "outside production"
             return (
-                f"ZENODO_API_URL is production Zenodo ({self.ZENODO_API_URL}) "
-                "outside production. Use the sandbox, or set "
-                "ZENODO_ALLOW_PRODUCTION=true to publish real DOIs from here."
+                "ZENODO_ALLOW_PRODUCTION is not true, so production Zenodo "
+                f"({self.ZENODO_API_URL}) is refused {where}: its DOIs are "
+                "permanent. Set it to true on the deployment that publishes "
+                "the hub's real records, or use the sandbox."
             )
         return None
 

@@ -83,10 +83,15 @@ routes    = true
 # two sites have separate accounts and tokens. Without one nothing is sent.
 ZENODO_ACCESS_TOKEN = "<SET>"
 # The deposition API. Empty means https://zenodo.org/api/deposit/depositions
-# in production and the sandbox, sandbox.zenodo.org, anywhere else.
+# in production, which ZENODO_ALLOW_PRODUCTION must still allow, and the
+# sandbox, sandbox.zenodo.org, anywhere else.
 ZENODO_API_URL = ""
-# Outside production, calls to zenodo.org are refused unless this is true:
-# its DOIs are permanent, and a test run once minted three.
+# Calls to zenodo.org are refused unless this is true, in production too:
+# its DOIs are permanent, and a test run once minted three. Set it in the
+# .env of the one deployment that publishes the hub's real records, not in
+# a product's [tool.splent.config], which every build reads: product:build
+# makes each deploy a production one, a staging server's included, so the
+# profile cannot tell them apart.
 ZENODO_ALLOW_PRODUCTION = false
 # Seconds to wait for Zenodo to accept a connection.
 ZENODO_CONNECT_TIMEOUT = 5
