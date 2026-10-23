@@ -167,9 +167,11 @@ def _pause(seconds: float) -> None:
 
 
 def _site_name() -> str:
-    """The product's name, SITE_NAME, or an empty string without one."""
-    name = current_app.config.get("SITE_NAME") if has_app_context() else None
-    return str(name or os.getenv("SITE_NAME") or "").strip()
+    """The product's name, SITE_NAME as the theme sets it, or an empty
+    string without one or outside an app."""
+    if not has_app_context():
+        return ""
+    return str(current_app.config.get("SITE_NAME") or "").strip()
 
 
 class ZenodoService:

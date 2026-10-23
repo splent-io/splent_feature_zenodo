@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 import requests
+from flask import Flask
 
 from splent_io.splent_feature_zenodo import services
 from splent_io.splent_feature_zenodo.services import (
@@ -29,7 +30,6 @@ SETTINGS = (
     "ZENODO_KEYWORDS",
     "ZENODO_COMMUNITY",
     "ZENODO_ACCESS_RIGHT",
-    "SITE_NAME",
 )
 
 
@@ -393,10 +393,14 @@ def test_extract_concept_doi_drops_a_value_that_does_not_fit_the_column():
 # --- API provenance -------------------------------------------------------
 
 
-def test_build_metadata_records_the_publishing_account_when_it_came_from_the_api(
-    monkeypatch,
-):
-    monkeypatch.setenv("SITE_NAME", "uvlhub")
+def _site(name):
+    """An app context whose SITE_NAME is ``name``, as the theme sets it."""
+    app = Flask(__name__)
+    app.config["SITE_NAME"] = name
+    return app.app_context()
+
+
+def test_build_metadata_records_the_publishing_account_when_it_came_from_the_api():
     # Author credit sent by an API client is a claim about somebody else, and a
     # Zenodo DOI is permanent, so the record has to say where the claim came
     # from. Only the account id travels: enough to trace it, without putting an
@@ -406,7 +410,8 @@ def test_build_metadata_records_the_publishing_account_when_it_came_from_the_api
     )
     dataset.ds_meta_data.api_publisher_user_id = 42
 
-    notes = ZenodoService().build_metadata(dataset)["notes"]
+    with _site("uvlhub"):
+        notes = ZenodoService().build_metadata(dataset)["notes"]
 
     assert "uvlhub account 42" in notes
     assert "not verified by uvlhub" in notes
@@ -422,16 +427,16 @@ def test_the_provenance_note_names_no_product_without_a_site_name():
     assert "uvlhub" not in notes
 
 
-def test_an_anonymous_record_carries_no_provenance_note(monkeypatch):
+def test_an_anonymous_record_carries_no_provenance_note():
     # It names nobody, so it claims nothing about anybody, and the account
     # id on a public page would undo the anonymity.
-    monkeypatch.setenv("SITE_NAME", "uvlhub")
     dataset = _dataset(
         authors=[SimpleNamespace(name="Ada", affiliation=None, orcid=None)]
     )
     dataset.ds_meta_data.api_publisher_user_id = 42
 
-    metadata = ZenodoService().build_metadata(dataset, anonymous=True)
+    with _site("uvlhub"):
+        metadata = ZenodoService().build_metadata(dataset, anonymous=True)
 
     assert "notes" not in metadata
     assert metadata["creators"] == [{"name": "Anonymous"}]
