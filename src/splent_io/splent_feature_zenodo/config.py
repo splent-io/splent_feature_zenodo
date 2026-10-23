@@ -47,11 +47,17 @@ def _count(name: str, default: int) -> int:
     return value
 
 
+def _flag(name: str) -> bool:
+    """True only for an explicit yes: 1, true, yes or on."""
+    return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def read_settings() -> dict:
     """Every setting of this feature, parsed from the environment."""
     return {
         "ZENODO_ACCESS_TOKEN": (os.getenv("ZENODO_ACCESS_TOKEN") or "").strip(),
         "ZENODO_API_URL": (os.getenv("ZENODO_API_URL") or "").strip(),
+        "ZENODO_ALLOW_PRODUCTION": _flag("ZENODO_ALLOW_PRODUCTION"),
         "ZENODO_CONNECT_TIMEOUT": _seconds("ZENODO_CONNECT_TIMEOUT", 5),
         "ZENODO_READ_TIMEOUT": _seconds("ZENODO_READ_TIMEOUT", 30),
         "ZENODO_UPLOAD_TIMEOUT": _seconds("ZENODO_UPLOAD_TIMEOUT", 90),

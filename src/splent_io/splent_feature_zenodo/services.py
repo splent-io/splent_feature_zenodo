@@ -1,9 +1,12 @@
 import logging
 import os
 import time
+from urllib.parse import urlsplit
 
 import requests
 from flask import current_app, has_app_context
+
+from splent_framework.managers.config_manager import resolve_config_name
 
 from splent_io.splent_feature_dataset.models import DataSet
 from splent_io.splent_feature_zenodo.config import read_settings
@@ -12,6 +15,13 @@ logger = logging.getLogger(__name__)
 
 # Mirrors the width of ds_meta_data.dataset_concept_doi.
 CONCEPT_DOI_MAX_LENGTH = 120
+
+PRODUCTION_API_URL = "https://zenodo.org/api/deposit/depositions"
+SANDBOX_API_URL = "https://sandbox.zenodo.org/api/deposit/depositions"
+PRODUCTION_HOSTS = frozenset({"zenodo.org", "www.zenodo.org"})
+
+# What a template writes for a value only the deployment can give.
+UNSET = "<SET>"
 
 # How long a health answer is reused. Long enough that a page polling it
 # costs Zenodo one request a minute per worker, short enough that a user who
@@ -195,18 +205,44 @@ class ZenodoService:
 
     def get_zenodo_url(self):
         """The deposition API: ZENODO_API_URL, else Zenodo in production and
-        its sandbox anywhere else (uvlhub read FLASK_ENV; a SPLENT product
-        says SPLENT_ENV)."""
+        its sandbox anywhere else (SPLENT_ENV, then FLASK_ENV, as the
+        framework reads them)."""
         explicit = self.settings["ZENODO_API_URL"]
         if explicit:
             return explicit
-        env = os.getenv("SPLENT_ENV") or os.getenv("FLASK_ENV") or "development"
-        if env in ("prod", "production"):
-            return "https://zenodo.org/api/deposit/depositions"
-        return "https://sandbox.zenodo.org/api/deposit/depositions"
+        return PRODUCTION_API_URL if self._in_production() else SANDBOX_API_URL
 
     def get_zenodo_access_token(self):
-        return self.settings["ZENODO_ACCESS_TOKEN"]
+        token = self.settings["ZENODO_ACCESS_TOKEN"]
+        return "" if token == UNSET else token
+
+    @staticmethod
+    def _in_production() -> bool:
+        return resolve_config_name() == "production"
+
+    def _refusal(self) -> str | None:
+        """Why nothing may be sent to Zenodo, or None when nothing stops it.
+
+        Outside production the production API is refused unless
+        ZENODO_ALLOW_PRODUCTION says otherwise. A DOI minted there is
+        permanent, and a test run once minted three, so reaching it from a
+        laptop, a CI job or a staging server has to be a decision rather
+        than a URL copied from a production .env.
+        """
+        if not self.ZENODO_ACCESS_TOKEN:
+            return "ZENODO_ACCESS_TOKEN is not set, so nothing is sent to Zenodo."
+        host = (urlsplit(self.ZENODO_API_URL).hostname or "").lower()
+        if (
+            host in PRODUCTION_HOSTS
+            and not self._in_production()
+            and not self.settings["ZENODO_ALLOW_PRODUCTION"]
+        ):
+            return (
+                f"ZENODO_API_URL is production Zenodo ({self.ZENODO_API_URL}) "
+                "outside production. Use the sandbox, or set "
+                "ZENODO_ALLOW_PRODUCTION=true to publish real DOIs from here."
+            )
+        return None
 
     @staticmethod
     def _extract_error_payload(response):
@@ -226,10 +262,10 @@ class ZenodoService:
         that timed out is not: it already waited as long as the hub will, and
         a user is still waiting on the request that made it.
         """
-        if not self.is_configured():
-            raise ZenodoConfigurationError(
-                "ZENODO_ACCESS_TOKEN is not set, so nothing is sent to Zenodo."
-            )
+        refusal = self._refusal()
+        if refusal:
+            logger.error("[ZENODO] %s", refusal)
+            raise ZenodoConfigurationError(refusal)
         repeatable = retry and method in RETRIED_METHODS
         attempts = 1 + (self.max_retries if repeatable else 0)
         for attempt in range(attempts):
@@ -315,8 +351,9 @@ class ZenodoService:
         raise error_class(message, status_code=status, details=error_payload)
 
     def is_configured(self) -> bool:
-        """Whether the hub has a token to talk to Zenodo with."""
-        return bool(self.ZENODO_ACCESS_TOKEN)
+        """Whether the hub may talk to Zenodo: it has a token, and an API it
+        is allowed to use from here (see _refusal)."""
+        return self._refusal() is None
 
     def health(self) -> bool:
         """Whether Zenodo answers and accepts the hub's token, read only.

@@ -19,7 +19,9 @@ from splent_io.splent_feature_zenodo.services import (
 )
 
 SETTINGS = (
+    "FLASK_ENV",
     "ZENODO_API_URL",
+    "ZENODO_ALLOW_PRODUCTION",
     "ZENODO_CONNECT_TIMEOUT",
     "ZENODO_READ_TIMEOUT",
     "ZENODO_UPLOAD_TIMEOUT",
@@ -32,6 +34,7 @@ def zenodo_settings(monkeypatch):
     """A token, the defaults for the rest, and no health answer left by
     another test."""
     monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
+    monkeypatch.setenv("SPLENT_ENV", "dev")
     for name in SETTINGS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(ZenodoService, "_health_cache", {})
@@ -683,3 +686,71 @@ def test_the_errors_are_reachable_through_the_service():
     assert ZenodoService.ConfigurationError is ZenodoConfigurationError
     assert ZenodoService.AuthError is ZenodoAuthError
     assert ZenodoService.ValidationError is ZenodoValidationError
+
+
+# --- Sandbox outside production --------------------------------------------
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_outside_production_the_sandbox_is_the_default(mock_request):
+    mock_request.return_value = _response(200, {"id": 9})
+
+    ZenodoService().get_deposition(9)
+
+    assert mock_request.call_args.args[1].startswith("https://sandbox.zenodo.org/")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://zenodo.org/api/deposit/depositions",
+        "https://www.zenodo.org/api/deposit/depositions",
+        "https://ZENODO.org/api/deposit/depositions/",
+    ],
+)
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_outside_production_the_production_api_is_refused(
+    mock_request, monkeypatch, url
+):
+    # A test run once minted three permanent DOIs on production Zenodo.
+    # Pointing a laptop, a CI job or a staging server at it has to be a
+    # decision, not a URL copied from a production .env.
+    monkeypatch.setenv("ZENODO_API_URL", url)
+    service = ZenodoService()
+
+    with pytest.raises(ZenodoConfigurationError, match="ZENODO_ALLOW_PRODUCTION"):
+        service.create_new_deposition(_dataset())
+
+    assert service.is_configured() is False
+    assert service.health() is False
+    mock_request.assert_not_called()
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_the_production_api_can_be_allowed_outside_production(
+    mock_request, monkeypatch
+):
+    monkeypatch.setenv("ZENODO_API_URL", "https://zenodo.org/api/deposit/depositions")
+    monkeypatch.setenv("ZENODO_ALLOW_PRODUCTION", "true")
+    mock_request.return_value = _response(200, {"id": 9})
+
+    assert ZenodoService().get_deposition(9) == {"id": 9}
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_in_production_the_production_api_needs_no_permission(
+    mock_request, monkeypatch
+):
+    monkeypatch.setenv("SPLENT_ENV", "prod")
+    mock_request.return_value = _response(200, {"id": 9})
+
+    assert ZenodoService().get_deposition(9) == {"id": 9}
+    assert mock_request.call_args.args[1].startswith("https://zenodo.org/")
+
+
+def test_the_placeholder_token_is_no_token(monkeypatch):
+    # [tool.splent.config] says <SET> so a deploy asks for it; in a
+    # development .env the placeholder is all there is.
+    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "<SET>")
+
+    assert ZenodoService().is_configured() is False

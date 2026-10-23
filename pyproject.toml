@@ -74,8 +74,17 @@ routes    = true
 # becomes a comma separated string. Keys ending in _HOST_PORT get the
 # product's port offset, so two products can run at once.
 [tool.splent.config]
-ZENODO_ACCESS_TOKEN = ""
+# A personal access token of the account that owns the hub's records, with
+# the deposit:write and deposit:actions scopes. Create it under Applications
+# on zenodo.org for production, and on sandbox.zenodo.org anywhere else: the
+# two sites have separate accounts and tokens. Without one nothing is sent.
+ZENODO_ACCESS_TOKEN = "<SET>"
+# The deposition API. Empty means https://zenodo.org/api/deposit/depositions
+# in production and the sandbox, sandbox.zenodo.org, anywhere else.
 ZENODO_API_URL = ""
+# Outside production, calls to zenodo.org are refused unless this is true:
+# its DOIs are permanent, and a test run once minted three.
+ZENODO_ALLOW_PRODUCTION = false
 # Seconds to wait for Zenodo to accept a connection.
 ZENODO_CONNECT_TIMEOUT = 5
 # Seconds to wait for Zenodo's answer to any call but the upload. Keep the
