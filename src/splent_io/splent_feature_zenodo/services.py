@@ -3,8 +3,10 @@ import os
 import time
 
 import requests
+from flask import current_app, has_app_context
 
 from splent_io.splent_feature_dataset.models import DataSet
+from splent_io.splent_feature_zenodo.config import read_settings
 
 logger = logging.getLogger(__name__)
 
@@ -16,24 +18,158 @@ CONCEPT_DOI_MAX_LENGTH = 120
 # waits for Zenodo to come back is not told it is down for long after.
 HEALTH_TTL_SECONDS = 60
 
+# The only calls sent again after a failure: repeating them changes nothing
+# the first attempt did not. A POST could create a second deposition, upload
+# a file twice or publish twice, so it is never repeated.
+RETRIED_METHODS = frozenset({"GET", "PUT", "DELETE"})
+# Answers that mean "try again": rate limited, or a gateway in front of
+# Zenodo that could not reach it.
+RETRIED_STATUSES = frozenset({429, 502, 503, 504})
+# The first pause between attempts, doubled after each one.
+RETRY_BACKOFF_SECONDS = 1.0
+# A Retry-After longer than this is not waited for inside a request that a
+# user is waiting on: the error carries it instead.
+RETRY_AFTER_LIMIT_SECONDS = 10
 
-class ZenodoUnavailableError(Exception):
-    pass
+
+class ZenodoError(Exception):
+    """Something Zenodo did not do. Every error this client raises is one.
+
+    ``str()`` is the detail for the log, Zenodo's own answer included when
+    there was one. ``user_message`` is what a page or an API response can
+    show, and ``http_status`` the status a route of the hub answers with:
+    the caller translates, this client knows nothing about the request that
+    led to it.
+    """
+
+    user_message = "Zenodo could not complete the request."
+    http_status = 502
+
+    def __init__(
+        self, message=None, *, status_code=None, details=None, user_message=None
+    ):
+        super().__init__(message or self.user_message)
+        # What Zenodo answered, or None when it did not answer at all.
+        self.status_code = status_code
+        # Zenodo's error body, or what went wrong on the way to it.
+        self.details = details
+        if user_message:
+            self.user_message = user_message
+
+
+class ZenodoUnavailableError(ZenodoError):
+    """Zenodo did not answer, or failed on its side (5xx). Worth trying later."""
+
+    user_message = "Zenodo is currently unavailable."
+    http_status = 503
+
+
+class ZenodoTimeoutError(ZenodoUnavailableError):
+    """Zenodo took longer than the configured timeouts to connect or answer."""
+
+    user_message = "Zenodo did not answer in time. Please try again later."
+
+
+class ZenodoRateLimitedError(ZenodoUnavailableError):
+    """Zenodo answered 429: the hub sent too many requests."""
+
+    user_message = (
+        "Zenodo is receiving too many requests from this hub. "
+        "Please try again in a few minutes."
+    )
+
+    def __init__(self, message=None, *, retry_after=None, **kwargs):
+        super().__init__(message, **kwargs)
+        # The seconds Zenodo asked to wait, when it said.
+        self.retry_after = retry_after
+
+
+class ZenodoConfigurationError(ZenodoError):
+    """The hub's Zenodo setup is wrong, and only an operator can fix it."""
+
+    user_message = (
+        "Publishing to Zenodo is not set up correctly on this hub. "
+        "Please tell its administrators."
+    )
+    http_status = 502
+
+
+class ZenodoAuthError(ZenodoConfigurationError):
+    """Zenodo refused the hub's token (401 or 403): wrong, revoked, or
+    without the deposit:write and deposit:actions scopes."""
+
+
+class ZenodoValidationError(ZenodoError):
+    """Zenodo refused what was sent (400 or 422), usually the metadata.
+
+    ``user_message`` lists the fields Zenodo complained about, so the person
+    who filled them can fix them.
+    """
+
+    user_message = "Zenodo did not accept the metadata."
+    http_status = 422
+
+    def __init__(self, message=None, **kwargs):
+        super().__init__(message, **kwargs)
+        problems = _field_problems(self.details)
+        if problems and "user_message" not in kwargs:
+            self.user_message = f"Zenodo did not accept the metadata: {problems}"
+
+
+def _field_problems(details, limit: int = 3) -> str:
+    """Zenodo's complaints about fields, short enough for a message."""
+    if not isinstance(details, dict):
+        return ""
+    problems = []
+    for error in details.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        messages = error.get("messages") or error.get("message") or ""
+        if isinstance(messages, list):
+            messages = " ".join(str(item) for item in messages)
+        field = str(error.get("field") or "").removeprefix("metadata.")
+        problems.append(f"{field}: {messages}" if field else str(messages))
+    if not problems and isinstance(details.get("message"), str):
+        problems.append(details["message"])
+    return "; ".join(problems[:limit])[:300]
+
+
+def _retry_after(response) -> float | None:
+    """The seconds a Retry-After header asks for, when it gives a number."""
+    headers = getattr(response, "headers", None) or {}
+    try:
+        return max(float(headers.get("Retry-After")), 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pause(seconds: float) -> None:
+    time.sleep(seconds)
 
 
 class ZenodoService:
     """Client for the Zenodo deposition API. Owns no relational entity, so it is
-    a plain service: any hub can deposit records, regardless of the stored model."""
+    a plain service: any hub can deposit records, regardless of the stored model.
+
+    Every call has a timeout, and every failure is a ZenodoError subclass.
+    """
 
     # So callers that reach it through the service locator (the dataset
-    # feature) can catch it without importing this feature.
+    # feature) can catch them without importing this feature.
+    Error = ZenodoError
     UnavailableError = ZenodoUnavailableError
+    TimeoutError = ZenodoTimeoutError
+    RateLimitedError = ZenodoRateLimitedError
+    ConfigurationError = ZenodoConfigurationError
+    AuthError = ZenodoAuthError
+    ValidationError = ZenodoValidationError
 
     # Answers of health(), shared by every instance of the process: the
     # service locator builds a new one on each access.
     _health_cache: dict = {}
 
     def __init__(self):
+        self.settings = self._settings()
         self.ZENODO_ACCESS_TOKEN = self.get_zenodo_access_token()
         self.ZENODO_API_URL = self.get_zenodo_url()
         # The token travels in a header, never in the query string: a URL
@@ -41,12 +177,27 @@ class ZenodoService:
         # it a credential that can edit every record of the hub's account.
         self.auth_headers = {"Authorization": f"Bearer {self.ZENODO_ACCESS_TOKEN}"}
         self.headers = {"Content-Type": "application/json", **self.auth_headers}
+        connect = self.settings["ZENODO_CONNECT_TIMEOUT"]
+        self.timeout = (connect, self.settings["ZENODO_READ_TIMEOUT"])
+        self.upload_timeout = (connect, self.settings["ZENODO_UPLOAD_TIMEOUT"])
+        self.max_retries = self.settings["ZENODO_MAX_RETRIES"]
+
+    @staticmethod
+    def _settings() -> dict:
+        """This feature's settings: app.config inside an app, where
+        inject_config left them and a product may have changed them, and the
+        environment outside one."""
+        settings = read_settings()
+        if has_app_context():
+            config = current_app.config
+            settings.update({key: config[key] for key in settings if key in config})
+        return settings
 
     def get_zenodo_url(self):
         """The deposition API: ZENODO_API_URL, else Zenodo in production and
         its sandbox anywhere else (uvlhub read FLASK_ENV; a SPLENT product
         says SPLENT_ENV)."""
-        explicit = os.getenv("ZENODO_API_URL")
+        explicit = self.settings["ZENODO_API_URL"]
         if explicit:
             return explicit
         env = os.getenv("SPLENT_ENV") or os.getenv("FLASK_ENV") or "development"
@@ -55,7 +206,7 @@ class ZenodoService:
         return "https://sandbox.zenodo.org/api/deposit/depositions"
 
     def get_zenodo_access_token(self):
-        return os.getenv("ZENODO_ACCESS_TOKEN")
+        return self.settings["ZENODO_ACCESS_TOKEN"]
 
     @staticmethod
     def _extract_error_payload(response):
@@ -64,36 +215,104 @@ class ZenodoService:
         except ValueError:
             return response.text
 
-    @staticmethod
-    def _is_unavailable_status(status_code: int) -> bool:
-        return status_code >= 500
+    def _request(
+        self, method: str, url: str, *, timeout=None, retry: bool = True, **kwargs
+    ):
+        """Send one call to Zenodo, bounded by the configured timeouts.
 
-    def _request(self, method: str, url: str, unavailable_message: str, **kwargs):
-        try:
-            return requests.request(method, url, **kwargs)
-        except requests.RequestException as exc:
-            raise ZenodoUnavailableError(unavailable_message) from exc
+        A GET, PUT or DELETE that could not connect, or that Zenodo answered
+        with 429, 502, 503 or 504, is sent again up to ZENODO_MAX_RETRIES
+        times, waiting longer each time, unless ``retry`` is False. A read
+        that timed out is not: it already waited as long as the hub will, and
+        a user is still waiting on the request that made it.
+        """
+        if not self.is_configured():
+            raise ZenodoConfigurationError(
+                "ZENODO_ACCESS_TOKEN is not set, so nothing is sent to Zenodo."
+            )
+        repeatable = retry and method in RETRIED_METHODS
+        attempts = 1 + (self.max_retries if repeatable else 0)
+        for attempt in range(attempts):
+            last = attempt + 1 == attempts
+            try:
+                response = requests.request(
+                    method, url, timeout=timeout or self.timeout, **kwargs
+                )
+            except requests.RequestException as exc:
+                error_class = (
+                    ZenodoTimeoutError
+                    if isinstance(exc, requests.Timeout)
+                    else ZenodoUnavailableError
+                )
+                # Only a failed connection is worth another go. A read that
+                # timed out (not a ConnectionError) already waited as long as
+                # the hub will.
+                if last or not isinstance(exc, requests.ConnectionError):
+                    logger.warning("[ZENODO] %s %s failed: %s", method, url, exc)
+                    raise error_class(details=f"{method} {url}: {exc}") from exc
+                pause = RETRY_BACKOFF_SECONDS * 2**attempt
+            else:
+                pause = None if last else self._retry_pause(response, attempt)
+                if pause is None:
+                    return response
+            logger.warning(
+                "[ZENODO] %s %s failed (attempt %s of %s), retrying in %s s",
+                method,
+                url,
+                attempt + 1,
+                attempts,
+                pause,
+            )
+            _pause(pause)
+
+    @staticmethod
+    def _retry_pause(response, attempt: int) -> float | None:
+        """How long to wait before sending again, or None to stop here."""
+        if response.status_code not in RETRIED_STATUSES:
+            return None
+        retry_after = _retry_after(response)
+        if retry_after is None:
+            return RETRY_BACKOFF_SECONDS * 2**attempt
+        return retry_after if retry_after <= RETRY_AFTER_LIMIT_SECONDS else None
 
     def _raise_for_zenodo_response(
         self,
         response,
         *,
-        expected_status: int,
+        expected_status: int | tuple,
         failure_message: str,
-        unavailable_message: str,
     ) -> None:
-        if response.status_code == expected_status:
+        """Raise the ZenodoError subclass that says what went wrong, unless
+        Zenodo answered with ``expected_status`` (one status or several)."""
+        expected = (
+            expected_status
+            if isinstance(expected_status, tuple)
+            else (expected_status,)
+        )
+        status = response.status_code
+        if status in expected:
             return
 
+        logger.warning("[ZENODO] %s: status %s", failure_message, status)
         error_payload = self._extract_error_payload(response)
-        if self._is_unavailable_status(response.status_code):
-            raise ZenodoUnavailableError(unavailable_message)
+        if status == 429:
+            raise ZenodoRateLimitedError(
+                status_code=status,
+                details=error_payload,
+                retry_after=_retry_after(response),
+            )
+        if status >= 500:
+            raise ZenodoUnavailableError(status_code=status, details=error_payload)
 
-        raise Exception(
-            f"{failure_message}. "
-            f"Status code: {response.status_code}. "
-            f"Error details: {error_payload}"
+        message = (
+            f"{failure_message}. Status code: {status}. Error details: {error_payload}"
         )
+        error_class = ZenodoError
+        if status in (401, 403):
+            error_class = ZenodoAuthError
+        elif status in (400, 422):
+            error_class = ZenodoValidationError
+        raise error_class(message, status_code=status, details=error_payload)
 
     def is_configured(self) -> bool:
         """Whether the hub has a token to talk to Zenodo with."""
@@ -115,15 +334,17 @@ class ZenodoService:
         if cached and now - cached[0] < HEALTH_TTL_SECONDS:
             return cached[1]
         try:
+            # Not retried: a dialog is waiting on the answer, and the next
+            # check comes soon enough.
             response = self._request(
                 "GET",
                 self.ZENODO_API_URL,
-                "Zenodo is currently unavailable.",
                 params={"size": 1},
                 headers=self.headers,
+                retry=False,
             )
             healthy = response.status_code == 200
-        except ZenodoUnavailableError:
+        except ZenodoError:
             healthy = False
         if not healthy:
             logger.warning("[ZENODO] Health check failed for %s", self.ZENODO_API_URL)
@@ -239,7 +460,6 @@ class ZenodoService:
         response = self._request(
             "POST",
             self.ZENODO_API_URL,
-            "Zenodo is currently unavailable.",
             json=data,
             headers=self.headers,
         )
@@ -247,7 +467,6 @@ class ZenodoService:
             response,
             expected_status=201,
             failure_message="Failed to create deposition",
-            unavailable_message="Zenodo is currently unavailable.",
         )
 
         return response.json()
@@ -264,34 +483,32 @@ class ZenodoService:
             response = self._request(
                 "POST",
                 upload_url,
-                "Zenodo is currently unavailable.",
                 data=data,
                 files=files,
                 headers=self.auth_headers,
+                timeout=self.upload_timeout,
             )
 
-        if response.status_code != 201:
-            logger.error(
-                f"Failed to upload ZIP: {response.status_code} {response.reason}"
-            )
-            if self._is_unavailable_status(response.status_code):
-                raise ZenodoUnavailableError("Zenodo is currently unavailable.")
-            try:
-                error_payload = (
-                    response.json()
-                )  # Zenodo sometimes returns a JSON error body
-            except ValueError:
-                error_payload = response.text  # otherwise fall back to raw HTML / text
-            raise Exception(f"Error uploading ZIP to Zenodo: {error_payload}")
+        self._raise_for_zenodo_response(
+            response,
+            expected_status=201,
+            failure_message="Failed to upload the ZIP",
+        )
 
         return response.json()
 
-    def publish_deposition(self, deposition_id: int):
+    def publish_deposition(self, deposition_id: int) -> dict | None:
         """
         Publish a deposition on Zenodo.
 
+        Not retried: a publish that timed out may have minted the DOI, and
+        the caller has to look before trying again (get_deposition).
+
         Args:
             deposition_id (int): The ID of the deposition to be published.
+
+        Returns:
+            dict: The published deposition as Zenodo returns it, with its DOI.
         """
         publish_url = f"{self.ZENODO_API_URL}/{deposition_id}/actions/publish"
         logger.info(f"Publishing deposition {deposition_id} at {publish_url}")
@@ -299,7 +516,6 @@ class ZenodoService:
         response = self._request(
             "POST",
             publish_url,
-            "Zenodo is currently unavailable.",
             headers=self.headers,
         )
 
@@ -309,8 +525,8 @@ class ZenodoService:
             response,
             expected_status=202,
             failure_message="Failed to publish deposition",
-            unavailable_message="Zenodo is currently unavailable.",
         )
+        return response.json()
 
     def update_deposition(self, deposition_id: int, metadata: dict) -> dict:
         """
@@ -330,14 +546,12 @@ class ZenodoService:
         edit_response = self._request(
             "POST",
             edit_url,
-            "Zenodo is currently unavailable.",
             headers=self.headers,
         )
         self._raise_for_zenodo_response(
             edit_response,
             expected_status=201,
             failure_message="Failed to change deposition to editable draft",
-            unavailable_message="Zenodo is currently unavailable.",
         )
 
         # Step 2: Update the deposition metadata
@@ -347,7 +561,6 @@ class ZenodoService:
         update_response = self._request(
             "PUT",
             update_url,
-            "Zenodo is currently unavailable.",
             json=data,
             headers=self.headers,
         )
@@ -355,7 +568,6 @@ class ZenodoService:
             update_response,
             expected_status=200,
             failure_message="Failed to update deposition",
-            unavailable_message="Zenodo is currently unavailable.",
         )
 
         # Step 3: Re-publish deposition
@@ -377,14 +589,12 @@ class ZenodoService:
         response = self._request(
             "GET",
             deposition_url,
-            "Zenodo is currently unavailable.",
             headers=self.headers,
         )
         self._raise_for_zenodo_response(
             response,
             expected_status=200,
             failure_message="Failed to get deposition",
-            unavailable_message="Zenodo is currently unavailable.",
         )
         return response.json()
 
@@ -467,18 +677,16 @@ class ZenodoService:
         response = self._request(
             "POST",
             url,
-            "Zenodo is currently unavailable.",
             headers=self.headers,
         )
         self._raise_for_zenodo_response(
             response,
             expected_status=201,
             failure_message="Failed to create new version draft on Zenodo",
-            unavailable_message="Zenodo is currently unavailable.",
         )
         latest_draft_url = response.json().get("links", {}).get("latest_draft")
         if not latest_draft_url:
-            raise Exception(
+            raise ZenodoError(
                 "Zenodo did not return a latest_draft URL for the new version."
             )
         new_deposition_id = int(latest_draft_url.rstrip("/").split("/")[-1])
@@ -493,7 +701,6 @@ class ZenodoService:
         response = self._request(
             "GET",
             files_url,
-            "Zenodo is currently unavailable.",
             headers=self.headers,
         )
         if response.status_code != 200:
@@ -508,7 +715,6 @@ class ZenodoService:
             del_response = self._request(
                 "DELETE",
                 f"{files_url}/{file_id}",
-                "Zenodo is currently unavailable.",
                 headers=self.auth_headers,
             )
             if del_response.status_code not in (200, 204):
@@ -522,7 +728,6 @@ class ZenodoService:
         response = self._request(
             "PUT",
             url,
-            "Zenodo is currently unavailable.",
             json={"metadata": metadata},
             headers=self.headers,
         )
@@ -530,5 +735,4 @@ class ZenodoService:
             response,
             expected_status=200,
             failure_message="Failed to update metadata on new version draft",
-            unavailable_message="Zenodo is currently unavailable.",
         )

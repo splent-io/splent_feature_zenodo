@@ -24,7 +24,9 @@ def _sign_in(test_client):
 
 
 def test_connection_test_for_a_signed_in_user(test_client, monkeypatch):
-    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
+    monkeypatch.setitem(
+        test_client.application.config, "ZENODO_ACCESS_TOKEN", "secret-token"
+    )
     _sign_in(test_client)
 
     with patch.object(ZenodoService, "health", return_value=True) as health:
@@ -35,7 +37,9 @@ def test_connection_test_for_a_signed_in_user(test_client, monkeypatch):
 
 
 def test_connection_test_reports_zenodo_down(test_client, monkeypatch):
-    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
+    monkeypatch.setitem(
+        test_client.application.config, "ZENODO_ACCESS_TOKEN", "secret-token"
+    )
     _sign_in(test_client)
 
     with patch.object(ZenodoService, "health", return_value=False):
@@ -48,7 +52,7 @@ def test_connection_test_reports_zenodo_down(test_client, monkeypatch):
 
 
 def test_connection_test_without_a_token_asks_nothing(test_client, monkeypatch):
-    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "")
+    monkeypatch.setitem(test_client.application.config, "ZENODO_ACCESS_TOKEN", "")
     _sign_in(test_client)
 
     with patch.object(ZenodoService, "health") as health:
@@ -62,7 +66,9 @@ def test_connection_test_without_a_token_asks_nothing(test_client, monkeypatch):
 def test_the_connection_test_writes_nothing_to_zenodo(test_client, monkeypatch):
     # uvlhub's version created, filled and deleted a real deposition with the
     # hub's token each time the retry dialog opened.
-    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
+    monkeypatch.setitem(
+        test_client.application.config, "ZENODO_ACCESS_TOKEN", "secret-token"
+    )
     monkeypatch.setattr(ZenodoService, "_health_cache", {})
     _sign_in(test_client)
 
@@ -85,3 +91,18 @@ def test_the_api_url_follows_the_environment(monkeypatch):
     assert "sandbox.zenodo.org" in ZenodoService().get_zenodo_url()
     monkeypatch.setenv("ZENODO_API_URL", "https://example.org/api")
     assert ZenodoService().get_zenodo_url() == "https://example.org/api"
+
+
+def test_inside_the_app_the_settings_come_from_its_config(test_client, monkeypatch):
+    # inject_config put them there, and a product's config may have changed
+    # them since: the environment is only the fallback outside an app.
+    config = test_client.application.config
+    monkeypatch.setitem(config, "ZENODO_READ_TIMEOUT", 12)
+    monkeypatch.setitem(config, "ZENODO_MAX_RETRIES", 0)
+    monkeypatch.setenv("ZENODO_READ_TIMEOUT", "99")
+
+    with test_client.application.app_context():
+        service = ZenodoService()
+
+    assert service.timeout[1] == 12
+    assert service.max_retries == 0

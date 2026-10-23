@@ -76,3 +76,15 @@ routes    = true
 [tool.splent.config]
 ZENODO_ACCESS_TOKEN = ""
 ZENODO_API_URL = ""
+# Seconds to wait for Zenodo to accept a connection.
+ZENODO_CONNECT_TIMEOUT = 5
+# Seconds to wait for Zenodo's answer to any call but the upload. Keep the
+# sum of a publication's calls under the worker timeout (gunicorn, nginx).
+ZENODO_READ_TIMEOUT = 30
+# Seconds to wait for Zenodo's answer once the ZIP is sent. Zenodo checks
+# the file before it answers, so this grows with the largest dataset.
+ZENODO_UPLOAD_TIMEOUT = 90
+# Times a read, an update or a delete is sent again after a connection
+# failure or a 429, 502, 503 or 504. A create, an upload or a publish never
+# is, since a second one would make a second deposition, file or DOI.
+ZENODO_MAX_RETRIES = 2

@@ -6,18 +6,43 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from splent_io.splent_feature_zenodo import services
 from splent_io.splent_feature_zenodo.services import (
+    ZenodoAuthError,
+    ZenodoConfigurationError,
+    ZenodoError,
+    ZenodoRateLimitedError,
     ZenodoService,
+    ZenodoTimeoutError,
     ZenodoUnavailableError,
+    ZenodoValidationError,
+)
+
+SETTINGS = (
+    "ZENODO_API_URL",
+    "ZENODO_CONNECT_TIMEOUT",
+    "ZENODO_READ_TIMEOUT",
+    "ZENODO_UPLOAD_TIMEOUT",
+    "ZENODO_MAX_RETRIES",
 )
 
 
 @pytest.fixture(autouse=True)
 def zenodo_settings(monkeypatch):
-    """A token, the sandbox, and no health answer left by another test."""
+    """A token, the defaults for the rest, and no health answer left by
+    another test."""
     monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
-    monkeypatch.delenv("ZENODO_API_URL", raising=False)
+    for name in SETTINGS:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(ZenodoService, "_health_cache", {})
+
+
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch):
+    """The waits between retries, recorded instead of slept."""
+    waited = []
+    monkeypatch.setattr(services, "_pause", waited.append)
+    return waited
 
 
 def _dataset(authors=None, tags=None, pub_type_value="journalarticle"):
@@ -69,11 +94,6 @@ def test_build_metadata_keywords_default_to_uvlhub():
     assert "uvlhub" in ZenodoService().build_metadata(_dataset())["keywords"]
 
 
-def test_is_unavailable_status():
-    assert ZenodoService._is_unavailable_status(503) is True
-    assert ZenodoService._is_unavailable_status(404) is False
-
-
 def test_extract_error_payload_falls_back_to_text():
     response = SimpleNamespace(
         json=lambda: (_ for _ in ()).throw(ValueError()), text="boom"
@@ -107,7 +127,7 @@ def test_create_new_deposition_raises_on_client_error(mock_request):
         status_code=400, json=lambda: {"error": "bad"}, text="bad"
     )
 
-    with pytest.raises(Exception):
+    with pytest.raises(ZenodoValidationError):
         ZenodoService().create_new_deposition(_dataset())
 
 
@@ -396,3 +416,270 @@ def test_health_reuses_its_answer(mock_request):
     assert ZenodoService().health() is True
 
     assert mock_request.call_count == 1
+
+
+# --- Timeouts -------------------------------------------------------------
+
+
+def _zip(tmp_path):
+    zip_path = tmp_path / "dataset.zip"
+    zip_path.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    return str(zip_path)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda service: service.create_new_deposition(_dataset()),
+        lambda service: service.get_deposition(9),
+        lambda service: service.publish_deposition(9),
+        lambda service: service.update_draft_metadata(9, {"title": "t"}),
+        lambda service: service.create_new_version_draft(9),
+        lambda service: service.delete_all_deposition_files(9),
+        lambda service: service.health(),
+    ],
+)
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_every_call_has_a_timeout(mock_request, call):
+    # Without one a Zenodo that accepts the connection and never answers
+    # holds the worker until gunicorn kills it, in the middle of a publish.
+    mock_request.side_effect = requests.ConnectionError("down")
+
+    try:
+        call(ZenodoService())
+    except ZenodoUnavailableError:
+        pass  # health() answers False instead
+
+    assert mock_request.call_args_list
+    for sent in mock_request.call_args_list:
+        assert sent.kwargs["timeout"] == (5, 30)
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_the_upload_has_its_own_timeout(mock_request, tmp_path):
+    mock_request.return_value = _response(201, {"id": 9})
+
+    ZenodoService().upload_zip(_dataset(), 9, _zip(tmp_path))
+
+    assert mock_request.call_args.kwargs["timeout"] == (5, 90)
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_the_timeouts_are_configurable(mock_request, monkeypatch, tmp_path):
+    monkeypatch.setenv("ZENODO_CONNECT_TIMEOUT", "2")
+    monkeypatch.setenv("ZENODO_READ_TIMEOUT", "7.5")
+    monkeypatch.setenv("ZENODO_UPLOAD_TIMEOUT", "300")
+    mock_request.return_value = _response(201, {"id": 9})
+    service = ZenodoService()
+
+    service.upload_zip(_dataset(), 9, _zip(tmp_path))
+    assert mock_request.call_args.kwargs["timeout"] == (2, 300)
+
+    mock_request.return_value = _response(200, {"id": 9})
+    service.get_deposition(9)
+    assert mock_request.call_args.kwargs["timeout"] == (2, 7.5)
+
+
+def test_a_timeout_that_is_not_a_number_of_seconds_keeps_the_default(monkeypatch):
+    monkeypatch.setenv("ZENODO_READ_TIMEOUT", "never")
+    monkeypatch.setenv("ZENODO_CONNECT_TIMEOUT", "0")
+    monkeypatch.setenv("ZENODO_MAX_RETRIES", "-1")
+
+    service = ZenodoService()
+
+    assert service.timeout == (5, 30)
+    assert service.max_retries == 2
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_timeout_is_a_typed_unavailable_error(mock_request):
+    mock_request.side_effect = requests.ReadTimeout("slow")
+
+    with pytest.raises(ZenodoTimeoutError) as raised:
+        ZenodoService().get_deposition(9)
+
+    # dataset already treats "unavailable" as "saved here, sync later".
+    assert isinstance(raised.value, ZenodoUnavailableError)
+    assert raised.value.http_status == 503
+    assert "in time" in raised.value.user_message
+
+
+# --- Retries --------------------------------------------------------------
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_read_that_timed_out_is_not_sent_again(mock_request):
+    # It already waited as long as the hub will; a second wait would hold
+    # the user's request past the worker timeout.
+    mock_request.side_effect = requests.ReadTimeout("slow")
+
+    with pytest.raises(ZenodoTimeoutError):
+        ZenodoService().get_deposition(9)
+
+    assert mock_request.call_count == 1
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_read_is_sent_again_when_the_connection_failed(mock_request, pauses):
+    mock_request.side_effect = [
+        requests.ConnectionError("refused"),
+        requests.ConnectTimeout("no route"),
+        _response(200, {"id": 9, "doi": "10.5072/zenodo.9"}),
+    ]
+
+    assert ZenodoService().get_doi(9) == "10.5072/zenodo.9"
+    assert mock_request.call_count == 3
+    assert pauses == [1.0, 2.0]
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_retries_are_bounded(mock_request, pauses):
+    mock_request.side_effect = requests.ConnectionError("refused")
+
+    with pytest.raises(ZenodoUnavailableError):
+        ZenodoService().get_deposition(9)
+
+    assert mock_request.call_count == 3  # the call and ZENODO_MAX_RETRIES = 2
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_the_number_of_retries_is_configurable(mock_request, monkeypatch):
+    monkeypatch.setenv("ZENODO_MAX_RETRIES", "0")
+    mock_request.side_effect = requests.ConnectionError("refused")
+
+    with pytest.raises(ZenodoUnavailableError):
+        ZenodoService().get_deposition(9)
+
+    assert mock_request.call_count == 1
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_gateway_error_is_retried_for_a_read(mock_request):
+    mock_request.side_effect = [
+        _response(503, {"message": "down"}),
+        _response(200, {"id": 9}),
+    ]
+
+    assert ZenodoService().get_deposition(9) == {"id": 9}
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda service: service.create_new_deposition(_dataset()),
+        lambda service: service.publish_deposition(9),
+        lambda service: service.create_new_version_draft(9),
+    ],
+)
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_post_is_never_sent_twice(mock_request, call):
+    # A second create is a second deposition, a second publish may be a
+    # second DOI: whoever called decides, after looking at what happened.
+    mock_request.return_value = _response(503, {"message": "down"})
+
+    with pytest.raises(ZenodoUnavailableError):
+        call(ZenodoService())
+
+    assert mock_request.call_count == 1
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_short_retry_after_is_obeyed(mock_request, pauses):
+    limited = _response(429, {"message": "slow down"})
+    limited.headers = {"Retry-After": "3"}
+    mock_request.side_effect = [limited, _response(200, {"id": 9})]
+
+    assert ZenodoService().get_deposition(9) == {"id": 9}
+    assert pauses == [3.0]
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_long_retry_after_is_handed_back_instead_of_waited(mock_request, pauses):
+    limited = _response(429, {"message": "slow down"})
+    limited.headers = {"Retry-After": "120"}
+    mock_request.return_value = limited
+
+    with pytest.raises(ZenodoRateLimitedError) as raised:
+        ZenodoService().get_deposition(9)
+
+    assert raised.value.retry_after == 120
+    assert raised.value.http_status == 503
+    assert pauses == []
+    assert mock_request.call_count == 1
+
+
+# --- Typed errors ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_refused_token_is_a_configuration_error(mock_request, status):
+    mock_request.return_value = _response(status, {"message": "bad token"})
+
+    with pytest.raises(ZenodoAuthError) as raised:
+        ZenodoService().get_deposition(9)
+
+    assert isinstance(raised.value, ZenodoConfigurationError)
+    assert raised.value.status_code == status
+    assert raised.value.http_status == 502
+    # The user cannot fix it, and the message does not pretend otherwise.
+    assert "administrators" in raised.value.user_message
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_validation_error_names_the_fields(mock_request):
+    mock_request.return_value = _response(
+        400,
+        {
+            "status": 400,
+            "message": "Validation error.",
+            "errors": [
+                {"field": "metadata.creators", "messages": ["Missing data."]},
+                {"field": "metadata.title", "message": "Too short."},
+            ],
+        },
+    )
+
+    with pytest.raises(ZenodoValidationError) as raised:
+        ZenodoService().create_new_deposition(_dataset())
+
+    error = raised.value
+    assert error.http_status == 422
+    assert error.user_message == (
+        "Zenodo did not accept the metadata: creators: Missing data.; title: Too short."
+    )
+    # The full answer stays in the message for the log.
+    assert "Status code: 400" in str(error)
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_an_unexpected_answer_is_still_a_zenodo_error(mock_request):
+    mock_request.return_value = _response(404, {"message": "not found"})
+
+    with pytest.raises(ZenodoError) as raised:
+        ZenodoService().get_deposition(9)
+
+    assert type(raised.value) is ZenodoError
+    assert raised.value.status_code == 404
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_nothing_is_sent_without_a_token(mock_request, monkeypatch):
+    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "")
+
+    with pytest.raises(ZenodoConfigurationError):
+        ZenodoService().create_new_deposition(_dataset())
+
+    mock_request.assert_not_called()
+
+
+def test_the_errors_are_reachable_through_the_service():
+    # dataset gets the service from the locator and must not import this
+    # feature to catch what it raises.
+    assert ZenodoService.Error is ZenodoError
+    assert ZenodoService.UnavailableError is ZenodoUnavailableError
+    assert ZenodoService.TimeoutError is ZenodoTimeoutError
+    assert ZenodoService.RateLimitedError is ZenodoRateLimitedError
+    assert ZenodoService.ConfigurationError is ZenodoConfigurationError
+    assert ZenodoService.AuthError is ZenodoAuthError
+    assert ZenodoService.ValidationError is ZenodoValidationError
