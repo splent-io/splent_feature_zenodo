@@ -11,7 +11,10 @@ license = "LGPL-3.0-or-later"
 license-files = ["COPYING", "COPYING.LESSER"]
 
 dependencies = [
-    "requests",
+    "splent_framework>=1.20.0",
+    # A floor with the security fixes, and no exact pin: the product's lock
+    # pins the version, and a pin here would block a patched release.
+    "requests>=2.33,<3",
 ]
 
 [tool.setuptools]
