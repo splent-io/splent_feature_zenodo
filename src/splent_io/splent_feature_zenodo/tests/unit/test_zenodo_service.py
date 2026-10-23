@@ -314,6 +314,43 @@ def test_delete_all_deposition_files_deletes_every_file(mock_request):
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_file_already_gone_counts_as_deleted(mock_request):
+    # A DELETE is sent again after a failed connection, and the first one
+    # may have arrived.
+    mock_request.side_effect = [
+        _response(200, [{"id": "a"}]),
+        _response(404, {"message": "not found"}),
+    ]
+
+    ZenodoService().delete_all_deposition_files(5)
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_file_that_cannot_be_deleted_stops_the_new_version(mock_request):
+    # uvlhub logged it and went on, and the new version was published with
+    # the previous version's file next to the new one.
+    mock_request.side_effect = [
+        _response(200, [{"id": "a"}, {"id": "b"}]),
+        _response(403, {"message": "forbidden"}),
+    ]
+
+    with pytest.raises(ZenodoAuthError):
+        ZenodoService().delete_all_deposition_files(5)
+
+    assert mock_request.call_count == 2
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_files_that_cannot_be_listed_stop_the_new_version(mock_request):
+    mock_request.return_value = _response(404, {"message": "not found"})
+
+    with pytest.raises(ZenodoError, match="list the files"):
+        ZenodoService().delete_all_deposition_files(5)
+
+    assert mock_request.call_count == 1
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
 def test_update_draft_metadata_raises_on_error(mock_request):
     mock_request.return_value = _response(400, {"error": "bad"})
 
@@ -774,6 +811,54 @@ def test_an_unexpected_answer_is_still_a_zenodo_error(mock_request):
 
     assert type(raised.value) is ZenodoError
     assert raised.value.status_code == 404
+
+
+def _not_json():
+    raise requests.JSONDecodeError("Expecting value", "<html>", 0)
+
+
+@pytest.mark.parametrize(
+    "call, status",
+    [
+        (lambda service: service.create_new_deposition(_dataset()), 201),
+        (lambda service: service.get_deposition(9), 200),
+        (lambda service: service.create_new_version_draft(9), 201),
+        (lambda service: service.delete_all_deposition_files(9), 200),
+    ],
+)
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_an_answer_that_is_not_json_is_a_zenodo_error(mock_request, call, status):
+    # A proxy's page served with the expected status: the caller catches
+    # ZenodoError, not the ValueError of a JSON parser.
+    mock_request.return_value = SimpleNamespace(
+        status_code=status, json=_not_json, text="<html>"
+    )
+
+    with pytest.raises(ZenodoError, match="not JSON") as raised:
+        call(ZenodoService())
+
+    assert raised.value.status_code == status
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_publish_that_was_accepted_does_not_fail_on_its_answer(mock_request):
+    # The DOI is minted once Zenodo says 202. Failing on the body would make
+    # the caller undo a record that is already published.
+    mock_request.return_value = SimpleNamespace(
+        status_code=202, json=_not_json, text="<html>"
+    )
+
+    assert ZenodoService().publish_deposition(9) is None
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_latest_draft_without_a_deposition_id_is_a_zenodo_error(mock_request):
+    mock_request.return_value = _response(
+        201, {"links": {"latest_draft": "https://sandbox.zenodo.org/api/x/draft"}}
+    )
+
+    with pytest.raises(ZenodoError, match="without a deposition id"):
+        ZenodoService().create_new_version_draft(111)
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")

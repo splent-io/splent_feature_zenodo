@@ -268,6 +268,34 @@ class ZenodoService:
         except ValueError:
             return response.text
 
+    @staticmethod
+    def _answer(response, failure_message: str, *, required: bool = True):
+        """The JSON body of an answer that had the expected status.
+
+        A body that is not JSON, such as a proxy's page served with a 200,
+        is a ZenodoError when the caller needs what it says: the id of a new
+        deposition, the deposition it asked for. After a call whose effect is
+        already done (an upload, an update, a publish) ``required`` is False
+        and the answer is None instead, since failing there would make the
+        caller undo what Zenodo has already published.
+        """
+        try:
+            return response.json()
+        except ValueError as exc:
+            logger.warning(
+                "[ZENODO] %s: status %s without a JSON body",
+                failure_message,
+                response.status_code,
+            )
+            if not required:
+                return None
+            raise ZenodoError(
+                f"{failure_message}. Status code: {response.status_code}, "
+                "but the answer is not JSON.",
+                status_code=response.status_code,
+                details=getattr(response, "text", None),
+            ) from exc
+
     def _request(
         self, method: str, url: str, *, timeout=None, retry: bool = True, **kwargs
     ):
@@ -566,11 +594,16 @@ class ZenodoService:
             failure_message="Failed to create deposition",
         )
 
-        return response.json()
+        return self._answer(response, "Failed to create deposition")
 
-    def upload_zip(self, dataset: DataSet, deposition_id: int, zip_path: str) -> dict:
+    def upload_zip(
+        self, dataset: DataSet, deposition_id: int, zip_path: str
+    ) -> dict | None:
         """
         Upload the ZIP of a dataset's files to a Zenodo deposition.
+
+        Returns the file as Zenodo describes it, or None when its answer
+        cannot be read: the file is there all the same.
         """
         file_name = os.path.basename(zip_path)
         data = {"name": file_name}
@@ -592,7 +625,7 @@ class ZenodoService:
             failure_message="Failed to upload the ZIP",
         )
 
-        return response.json()
+        return self._answer(response, "Failed to upload the ZIP", required=False)
 
     def publish_deposition(self, deposition_id: int) -> dict | None:
         """
@@ -605,7 +638,9 @@ class ZenodoService:
             deposition_id (int): The ID of the deposition to be published.
 
         Returns:
-            dict: The published deposition as Zenodo returns it, with its DOI.
+            dict | None: The published deposition as Zenodo returns it, with
+            its DOI, or None when the answer cannot be read. The DOI is
+            minted all the same, and get_doi asks for it.
         """
         publish_url = f"{self.ZENODO_API_URL}/{deposition_id}/actions/publish"
         logger.info(f"Publishing deposition {deposition_id} at {publish_url}")
@@ -623,9 +658,9 @@ class ZenodoService:
             expected_status=202,
             failure_message="Failed to publish deposition",
         )
-        return response.json()
+        return self._answer(response, "Failed to publish deposition", required=False)
 
-    def update_deposition(self, deposition_id: int, metadata: dict) -> dict:
+    def update_deposition(self, deposition_id: int, metadata: dict) -> dict | None:
         """
         Update a deposition in Zenodo.
 
@@ -634,7 +669,8 @@ class ZenodoService:
             metadata (dict): The metadata to update the deposition with.
 
         Returns:
-            dict: The response in JSON format with the details of the updated deposition.
+            dict | None: The response in JSON format with the details of the
+            updated deposition, or None when it cannot be read.
         """
 
         # Step 1: Change the deposition to an editable draft
@@ -670,7 +706,9 @@ class ZenodoService:
         # Step 3: Re-publish deposition
         self.publish_deposition(deposition_id=deposition_id)
 
-        return update_response.json()
+        return self._answer(
+            update_response, "Failed to update deposition", required=False
+        )
 
     def get_deposition(self, deposition_id: int) -> dict:
         """
@@ -693,7 +731,7 @@ class ZenodoService:
             expected_status=200,
             failure_message="Failed to get deposition",
         )
-        return response.json()
+        return self._answer(response, "Failed to get deposition")
 
     def get_doi(self, deposition_id: int) -> str:
         """
@@ -781,32 +819,51 @@ class ZenodoService:
             expected_status=201,
             failure_message="Failed to create new version draft on Zenodo",
         )
-        latest_draft_url = response.json().get("links", {}).get("latest_draft")
+        answer = self._answer(response, "Failed to create new version draft on Zenodo")
+        links = answer.get("links") if isinstance(answer, dict) else None
+        latest_draft_url = (links or {}).get("latest_draft")
         if not latest_draft_url:
             raise ZenodoError(
                 "Zenodo did not return a latest_draft URL for the new version."
             )
-        new_deposition_id = int(latest_draft_url.rstrip("/").split("/")[-1])
+        try:
+            new_deposition_id = int(str(latest_draft_url).rstrip("/").split("/")[-1])
+        except ValueError:
+            raise ZenodoError(
+                f"Zenodo returned a latest_draft URL without a deposition id: "
+                f"{latest_draft_url}"
+            ) from None
         logger.info(
             f"[ZENODO] New version draft {new_deposition_id} created from {prev_deposition_id}"
         )
         return new_deposition_id
 
     def delete_all_deposition_files(self, deposition_id: int) -> None:
-        """Delete every file on a draft (clears the files copied from the previous version)."""
+        """Delete every file on a draft (clears the files copied from the previous version).
+
+        Fails, with a ZenodoError, when the files cannot be listed or one of
+        them cannot be deleted. uvlhub logged it and went on, and the draft
+        was then published with the previous version's file next to the new
+        one, under a DOI nobody can correct, or refused because the file name
+        was taken. A file already gone (404) counts as deleted: a DELETE is
+        sent again after a failed connection, and the first one may have
+        arrived.
+        """
         files_url = f"{self.ZENODO_API_URL}/{deposition_id}/files"
+        failure = f"Failed to list the files of deposition {deposition_id}"
         response = self._request(
             "GET",
             files_url,
             headers=self.headers,
         )
-        if response.status_code != 200:
-            logger.warning(
-                f"[ZENODO] Could not list files for deposition {deposition_id}: {response.status_code}"
-            )
-            return
-        for entry in response.json():
-            file_id = entry.get("id")
+        self._raise_for_zenodo_response(
+            response, expected_status=200, failure_message=failure
+        )
+        entries = self._answer(response, failure)
+        if not isinstance(entries, list):
+            raise ZenodoError(f"{failure}: Zenodo did not answer with a list.")
+        for entry in entries:
+            file_id = entry.get("id") if isinstance(entry, dict) else None
             if not file_id:
                 continue
             del_response = self._request(
@@ -814,10 +871,13 @@ class ZenodoService:
                 f"{files_url}/{file_id}",
                 headers=self.auth_headers,
             )
-            if del_response.status_code not in (200, 204):
-                logger.warning(
-                    f"[ZENODO] Failed to delete file {file_id}: {del_response.status_code}"
-                )
+            self._raise_for_zenodo_response(
+                del_response,
+                expected_status=(200, 204, 404),
+                failure_message=(
+                    f"Failed to delete file {file_id} of deposition {deposition_id}"
+                ),
+            )
 
     def update_draft_metadata(self, deposition_id: int, metadata: dict) -> None:
         """Set metadata on an editable draft (no edit/publish cycle needed)."""
