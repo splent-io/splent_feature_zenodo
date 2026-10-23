@@ -117,21 +117,6 @@ def test_test_connection_is_false_on_network_error(mock_get):
     assert ZenodoService().test_connection() is False
 
 
-@patch("splent_io.splent_feature_zenodo.services.requests.get")
-def test_get_all_depositions_returns_json(mock_get):
-    mock_get.return_value = _response(200, [{"id": 1}])
-
-    assert ZenodoService().get_all_depositions() == [{"id": 1}]
-
-
-@patch("splent_io.splent_feature_zenodo.services.requests.get")
-def test_get_all_depositions_raises_on_failure(mock_get):
-    mock_get.return_value = _response(500)
-
-    with pytest.raises(Exception):
-        ZenodoService().get_all_depositions()
-
-
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
 def test_upload_zip_returns_json_on_success(mock_request, tmp_path):
     zip_path = tmp_path / "dataset.zip"

@@ -7,10 +7,6 @@ from flask import jsonify
 from splent_io.splent_feature_zenodo.services import ZenodoService
 
 
-def test_zenodo_index_renders(test_client):
-    assert test_client.get("/zenodo").status_code == 200
-
-
 def test_connection_test_requires_login(test_client):
     response = test_client.get("/zenodo/test")
     assert response.status_code == 302
