@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -22,6 +23,14 @@ PRODUCTION_HOSTS = frozenset({"zenodo.org", "www.zenodo.org"})
 
 # What a template writes for a value only the deployment can give.
 UNSET = "<SET>"
+
+# The access rights a deposit can take without further fields: embargoed
+# needs an embargo date and restricted access conditions, which nothing here
+# sends.
+ACCESS_RIGHTS = frozenset({"open", "closed"})
+
+# A DOI, bare or inside an address such as https://doi.org/10.1234/abcd.
+DOI_PATTERN = re.compile(r"10\.\d{4,9}/[^\s\"<>]*[^\s\"<>.,;:)]")
 
 # How long a health answer is reused. Long enough that a page polling it
 # costs Zenodo one request a minute per worker, short enough that a user who
@@ -155,6 +164,12 @@ def _retry_after(response) -> float | None:
 
 def _pause(seconds: float) -> None:
     time.sleep(seconds)
+
+
+def _site_name() -> str:
+    """The product's name, SITE_NAME, or an empty string without one."""
+    name = current_app.config.get("SITE_NAME") if has_app_context() else None
+    return str(name or os.getenv("SITE_NAME") or "").strip()
 
 
 class ZenodoService:
@@ -391,16 +406,21 @@ class ZenodoService:
     def build_metadata(
         self, dataset: DataSet, anonymous: bool = False, version: str = None
     ) -> dict:
-        pub_type = (
-            dataset.ds_meta_data.publication_type.value
-            if dataset.ds_meta_data.publication_type
-            else None
-        )
+        """The deposition metadata Zenodo receives for ``dataset``.
 
-        upload_type = "dataset" if pub_type == "none" else "publication"
-        publication_type = pub_type if pub_type and pub_type != "none" else None
+        Nothing in it names a product: the keywords, the community and the
+        access right a hub adds come from its configuration, and the
+        provenance note names SITE_NAME.
+        """
+        meta = dataset.ds_meta_data
+        access_right = str(self.settings["ZENODO_ACCESS_RIGHT"] or "").lower()
+        if access_right not in ACCESS_RIGHTS:
+            raise ZenodoConfigurationError(
+                f"ZENODO_ACCESS_RIGHT is {access_right!r}; this client sends "
+                f"{' or '.join(sorted(ACCESS_RIGHTS))}."
+            )
 
-        if anonymous or not dataset.ds_meta_data.authors:
+        if anonymous or not meta.authors:
             creators = [{"name": "Anonymous"}]
         else:
             creators = [
@@ -413,25 +433,31 @@ class ZenodoService:
                     ),
                     **({"orcid": author.orcid} if author.orcid else {}),
                 }
-                for author in dataset.ds_meta_data.authors
+                for author in meta.authors
             ]
 
-        keywords = (
-            ["uvlhub"]
-            if not dataset.ds_meta_data.tags
-            else dataset.ds_meta_data.tags.replace(", ", ",").split(",") + ["uvlhub"]
-        )
-
         metadata = {
-            "title": dataset.ds_meta_data.title,
-            "upload_type": upload_type,
-            "publication_type": publication_type,
-            "description": dataset.ds_meta_data.description,
+            "title": meta.title,
+            # A hub deposits datasets. The publication type describes the
+            # article a dataset goes with, which is a related identifier
+            # below. uvlhub sent it as the record's own type, so every
+            # dataset was catalogued as a journal article, and one without a
+            # publication type was refused after it was saved locally.
+            "upload_type": "dataset",
+            "description": meta.description,
             "creators": creators,
-            "keywords": keywords,
-            "access_right": "open",
+            "keywords": self.build_keywords(meta.tags),
+            "access_right": access_right,
             "license": "CC-BY-4.0",
         }
+
+        related = self.build_related_identifiers(meta)
+        if related:
+            metadata["related_identifiers"] = related
+
+        community = str(self.settings["ZENODO_COMMUNITY"] or "").strip()
+        if community:
+            metadata["communities"] = [{"identifier": community}]
 
         version_tag = (
             version
@@ -441,11 +467,44 @@ class ZenodoService:
         if version_tag:
             metadata["version"] = str(version_tag)
 
-        provenance = self.build_api_provenance_note(dataset)
+        # An anonymous record names nobody, so it makes no claim about
+        # anybody to trace, and the account id would undo the anonymity.
+        provenance = None if anonymous else self.build_api_provenance_note(dataset)
         if provenance:
             metadata["notes"] = provenance
 
         return metadata
+
+    def build_keywords(self, tags: str | None) -> list[str]:
+        """The dataset's tags and then ZENODO_KEYWORDS, each once.
+
+        Trimmed, without blanks, and compared regardless of case, so a hub
+        keyword the user already typed as a tag is not repeated.
+        """
+        extra = self.settings["ZENODO_KEYWORDS"]
+        if isinstance(extra, str):
+            extra = extra.split(",")
+        keywords, seen = [], set()
+        for keyword in [*(tags or "").split(","), *(extra or [])]:
+            keyword = str(keyword).strip()
+            if keyword and keyword.casefold() not in seen:
+                seen.add(keyword.casefold())
+                keywords.append(keyword)
+        return keywords
+
+    @staticmethod
+    def build_related_identifiers(meta) -> list[dict]:
+        """The article the dataset supplements, by its DOI.
+
+        The same relation the dataset page declares in its DataCite metadata
+        (IsSupplementTo). The publication DOI field also takes an address,
+        so only a value with a DOI in it is sent: Zenodo refuses an
+        identifier it cannot read, and that would refuse the whole record.
+        """
+        match = DOI_PATTERN.search(getattr(meta, "publication_doi", None) or "")
+        if not match:
+            return []
+        return [{"identifier": match.group(0), "relation": "isSupplementTo"}]
 
     @staticmethod
     def build_api_provenance_note(dataset: DataSet) -> str | None:
@@ -457,14 +516,23 @@ class ZenodoService:
         from, so it can be neither traced nor contested. Web uploads are
         already attributed to the account that filled the form, and get no
         note. Only the account id is published: it identifies the publisher for
-        uvlhub staff without putting an email address on a public page.
+        the hub's staff without putting an email address on a public page.
+        The hub is named by SITE_NAME, and without one it is "the hub".
         """
         publisher_id = getattr(dataset.ds_meta_data, "api_publisher_user_id", None)
         if not isinstance(publisher_id, int):
             return None
+        site = _site_name()
+        if not site:
+            return (
+                f"Published through the hub's API by account {publisher_id}. "
+                "The author credit on this record was supplied by that client "
+                "and is not verified by the hub."
+            )
         return (
-            f"Published through the uvlhub API by uvlhub account {publisher_id}. "
-            "The author credit on this record was supplied by that client and is not verified by uvlhub."
+            f"Published through the {site} API by {site} account {publisher_id}. "
+            "The author credit on this record was supplied by that client and "
+            f"is not verified by {site}."
         )
 
     def create_new_deposition(self, dataset: DataSet, anonymous: bool = False) -> dict:
@@ -479,17 +547,7 @@ class ZenodoService:
             dict: The response in JSON format with the details of the created deposition.
         """
 
-        logger.info("Dataset sending to Zenodo...")
-        pub_type = (
-            dataset.ds_meta_data.publication_type.value
-            if dataset.ds_meta_data.publication_type
-            else "Not specified"
-        )
-
-        logger.info(f"Publication type... {pub_type}")
-
-        logger.info(f"Anonymous upload: {anonymous}")
-
+        logger.info(f"Dataset sending to Zenodo (anonymous: {anonymous})")
         metadata = self.build_metadata(dataset, anonymous=anonymous)
 
         data = {"metadata": metadata}
@@ -510,7 +568,7 @@ class ZenodoService:
 
     def upload_zip(self, dataset: DataSet, deposition_id: int, zip_path: str) -> dict:
         """
-        Upload a ZIP file containing all UVL models to a Zenodo deposition.
+        Upload the ZIP of a dataset's files to a Zenodo deposition.
         """
         file_name = os.path.basename(zip_path)
         data = {"name": file_name}

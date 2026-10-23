@@ -52,6 +52,12 @@ def _flag(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _list(name: str) -> list[str]:
+    """A comma separated list, without blanks."""
+    raw = os.getenv(name) or ""
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 def read_settings() -> dict:
     """Every setting of this feature, parsed from the environment."""
     return {
@@ -62,6 +68,11 @@ def read_settings() -> dict:
         "ZENODO_READ_TIMEOUT": _seconds("ZENODO_READ_TIMEOUT", 30),
         "ZENODO_UPLOAD_TIMEOUT": _seconds("ZENODO_UPLOAD_TIMEOUT", 90),
         "ZENODO_MAX_RETRIES": _count("ZENODO_MAX_RETRIES", 2),
+        "ZENODO_KEYWORDS": _list("ZENODO_KEYWORDS"),
+        "ZENODO_COMMUNITY": (os.getenv("ZENODO_COMMUNITY") or "").strip(),
+        "ZENODO_ACCESS_RIGHT": (
+            (os.getenv("ZENODO_ACCESS_RIGHT") or "").strip().lower() or "open"
+        ),
     }
 
 

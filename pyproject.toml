@@ -33,7 +33,7 @@ cli_version = "1.25.1"
 # and provides.routes_manual (routes built from configuration at
 # registration time, which have no literal path to find in source).
 [tool.splent.contract]
-description = "Zenodo deposition client: publishes uvlhub datasets and gets their DOIs (the sandbox outside production)"
+description = "Zenodo deposition client: publishes a hub's datasets and gets their DOIs (the sandbox outside production)"
 archetype = "light"
 
 [tool.splent.contract.provides]
@@ -97,3 +97,12 @@ ZENODO_UPLOAD_TIMEOUT = 90
 # failure or a 429, 502, 503 or 504. A create, an upload or a publish never
 # is, since a second one would make a second deposition, file or DOI.
 ZENODO_MAX_RETRIES = 2
+# Keywords every deposit gets after the dataset's own tags, for example the
+# hub's name so its records can be found together. None by default.
+ZENODO_KEYWORDS = []
+# The identifier of a Zenodo community each deposit asks to join, such as
+# the hub's own. The community's curators accept or decline each request.
+# Empty asks to join none.
+ZENODO_COMMUNITY = ""
+# open, or closed for records whose files only their owner sees on Zenodo.
+ZENODO_ACCESS_RIGHT = "open"

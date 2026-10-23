@@ -26,6 +26,10 @@ SETTINGS = (
     "ZENODO_READ_TIMEOUT",
     "ZENODO_UPLOAD_TIMEOUT",
     "ZENODO_MAX_RETRIES",
+    "ZENODO_KEYWORDS",
+    "ZENODO_COMMUNITY",
+    "ZENODO_ACCESS_RIGHT",
+    "SITE_NAME",
 )
 
 
@@ -48,10 +52,14 @@ def pauses(monkeypatch):
     return waited
 
 
-def _dataset(authors=None, tags=None, pub_type_value="journalarticle"):
+def _dataset(authors=None, tags=None, pub_type_value="article", publication_doi=None):
+    # The values PublicationType really has (dataset/models.py); uvlhub's
+    # test used "none", which it lost, and hid that every deposit went out
+    # as a publication.
     publication_type = SimpleNamespace(value=pub_type_value) if pub_type_value else None
     meta = SimpleNamespace(
         publication_type=publication_type,
+        publication_doi=publication_doi,
         authors=authors or [],
         tags=tags,
         title="My title",
@@ -86,15 +94,84 @@ def test_build_metadata_includes_real_authors():
     assert metadata["creators"][0]["orcid"] == "0000-0001"
 
 
-def test_build_metadata_treats_none_publication_type_as_dataset():
-    metadata = ZenodoService().build_metadata(_dataset(pub_type_value="none"))
+@pytest.mark.parametrize("pub_type_value", ["article", "conferencepaper", None])
+def test_a_deposit_is_always_a_dataset(pub_type_value):
+    # The publication type describes the article the dataset goes with. As
+    # the record's own type it catalogued datasets as articles, and with no
+    # type Zenodo refused the record after it was saved here.
+    metadata = ZenodoService().build_metadata(_dataset(pub_type_value=pub_type_value))
 
     assert metadata["upload_type"] == "dataset"
-    assert metadata["publication_type"] is None
+    assert "publication_type" not in metadata
 
 
-def test_build_metadata_keywords_default_to_uvlhub():
-    assert "uvlhub" in ZenodoService().build_metadata(_dataset())["keywords"]
+@pytest.mark.parametrize(
+    "publication_doi",
+    ["10.1145/3593434.3593441", "https://doi.org/10.1145/3593434.3593441"],
+)
+def test_the_article_is_a_related_identifier(publication_doi):
+    metadata = ZenodoService().build_metadata(_dataset(publication_doi=publication_doi))
+
+    assert metadata["related_identifiers"] == [
+        {"identifier": "10.1145/3593434.3593441", "relation": "isSupplementTo"}
+    ]
+
+
+@pytest.mark.parametrize("publication_doi", [None, "", "https://example.org/paper"])
+def test_only_a_doi_becomes_a_related_identifier(publication_doi):
+    # Zenodo refuses an identifier it cannot read, and with it the record.
+    metadata = ZenodoService().build_metadata(_dataset(publication_doi=publication_doi))
+
+    assert "related_identifiers" not in metadata
+
+
+def test_the_generic_layer_adds_no_keyword_of_its_own():
+    # uvlhub tagged every record "uvlhub", and so did any hub built on it.
+    assert ZenodoService().build_metadata(_dataset())["keywords"] == []
+
+
+def test_the_hub_keywords_come_from_configuration(monkeypatch):
+    monkeypatch.setenv("ZENODO_KEYWORDS", "uvlhub, feature models")
+
+    keywords = ZenodoService().build_metadata(_dataset(tags="uvl"))["keywords"]
+
+    assert keywords == ["uvl", "uvlhub", "feature models"]
+
+
+def test_keywords_are_trimmed_without_blanks_or_repeats(monkeypatch):
+    monkeypatch.setenv("ZENODO_KEYWORDS", "uvlhub")
+
+    keywords = ZenodoService().build_metadata(
+        _dataset(tags=" automotive ,,UVLHub,  linux,automotive, ")
+    )["keywords"]
+
+    assert keywords == ["automotive", "UVLHub", "linux"]
+
+
+def test_a_community_is_requested_when_configured(monkeypatch):
+    assert "communities" not in ZenodoService().build_metadata(_dataset())
+
+    monkeypatch.setenv("ZENODO_COMMUNITY", "uvlhub")
+
+    assert ZenodoService().build_metadata(_dataset())["communities"] == [
+        {"identifier": "uvlhub"}
+    ]
+
+
+def test_the_access_right_comes_from_configuration(monkeypatch):
+    monkeypatch.setenv("ZENODO_ACCESS_RIGHT", "Closed")
+
+    assert ZenodoService().build_metadata(_dataset())["access_right"] == "closed"
+
+
+@pytest.mark.parametrize("access_right", ["embargoed", "restricted", "opne"])
+def test_an_access_right_this_client_cannot_send_is_refused(monkeypatch, access_right):
+    # embargoed and restricted need fields nothing here sends, and a typo
+    # must not quietly become open.
+    monkeypatch.setenv("ZENODO_ACCESS_RIGHT", access_right)
+
+    with pytest.raises(ZenodoConfigurationError, match="ZENODO_ACCESS_RIGHT"):
+        ZenodoService().build_metadata(_dataset())
 
 
 def test_extract_error_payload_falls_back_to_text():
@@ -316,7 +393,10 @@ def test_extract_concept_doi_drops_a_value_that_does_not_fit_the_column():
 # --- API provenance -------------------------------------------------------
 
 
-def test_build_metadata_records_the_publishing_account_when_it_came_from_the_api():
+def test_build_metadata_records_the_publishing_account_when_it_came_from_the_api(
+    monkeypatch,
+):
+    monkeypatch.setenv("SITE_NAME", "uvlhub")
     # Author credit sent by an API client is a claim about somebody else, and a
     # Zenodo DOI is permanent, so the record has to say where the claim came
     # from. Only the account id travels: enough to trace it, without putting an
@@ -330,6 +410,31 @@ def test_build_metadata_records_the_publishing_account_when_it_came_from_the_api
 
     assert "uvlhub account 42" in notes
     assert "not verified by uvlhub" in notes
+
+
+def test_the_provenance_note_names_no_product_without_a_site_name():
+    dataset = _dataset()
+    dataset.ds_meta_data.api_publisher_user_id = 42
+
+    notes = ZenodoService().build_metadata(dataset)["notes"]
+
+    assert notes.startswith("Published through the hub's API by account 42.")
+    assert "uvlhub" not in notes
+
+
+def test_an_anonymous_record_carries_no_provenance_note(monkeypatch):
+    # It names nobody, so it claims nothing about anybody, and the account
+    # id on a public page would undo the anonymity.
+    monkeypatch.setenv("SITE_NAME", "uvlhub")
+    dataset = _dataset(
+        authors=[SimpleNamespace(name="Ada", affiliation=None, orcid=None)]
+    )
+    dataset.ds_meta_data.api_publisher_user_id = 42
+
+    metadata = ZenodoService().build_metadata(dataset, anonymous=True)
+
+    assert "notes" not in metadata
+    assert metadata["creators"] == [{"name": "Anonymous"}]
 
 
 def test_build_metadata_adds_no_provenance_note_for_a_web_upload():
