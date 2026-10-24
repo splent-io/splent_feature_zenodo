@@ -14,6 +14,18 @@ from splent_io.splent_feature_zenodo.config import read_settings
 
 logger = logging.getLogger(__name__)
 
+
+def deposit_license() -> str:
+    """The license a deposit names: the one every dataset of the hub is
+    published under, dataset's DATASET_LICENSE (its fair_metadata, dataset
+    0.6.0 and later), or CC-BY-4.0 with an older dataset, as before."""
+    try:
+        from splent_io.splent_feature_dataset.fair_metadata import dataset_license
+    except ImportError:
+        return "CC-BY-4.0"
+    return dataset_license().spdx
+
+
 # Mirrors the width of ds_meta_data.dataset_concept_doi.
 CONCEPT_DOI_MAX_LENGTH = 120
 
@@ -485,7 +497,7 @@ class ZenodoService:
             "creators": creators,
             "keywords": self.build_keywords(meta.tags),
             "access_right": access_right,
-            "license": "CC-BY-4.0",
+            "license": deposit_license(),
         }
 
         related = self.build_related_identifiers(meta)

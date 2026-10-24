@@ -119,7 +119,9 @@ ZENODO_KEYWORDS = ["uvlhub"]
 - `keywords` are the dataset's tags and then `ZENODO_KEYWORDS`, trimmed,
   without blanks, each once regardless of case.
 - `access_right` comes from `ZENODO_ACCESS_RIGHT`, `communities` from
-  `ZENODO_COMMUNITY`, and the license is CC-BY-4.0.
+  `ZENODO_COMMUNITY`, and the license is the one every dataset of the hub
+  is published under, dataset's `DATASET_LICENSE` (dataset 0.6.0 and
+  later; CC-BY-4.0 with an older dataset).
 - A dataset published through the hub's API carries a note that says so,
   with the publishing account's id, since its author credit came from that
   client. The note names the hub by `SITE_NAME`, which the theme puts in

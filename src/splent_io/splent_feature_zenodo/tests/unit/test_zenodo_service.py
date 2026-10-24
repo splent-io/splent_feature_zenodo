@@ -82,6 +82,19 @@ def test_build_metadata_uses_anonymous_creator_when_anonymous():
     assert metadata["access_right"] == "open"
 
 
+def test_build_metadata_names_the_license_of_the_hub(monkeypatch):
+    """dataset's DATASET_LICENSE (fair_metadata.dataset_license), CC-BY-4.0
+    by default, and with a dataset older than it."""
+    assert ZenodoService().build_metadata(_dataset())["license"] == "CC-BY-4.0"
+
+    fair = pytest.importorskip("splent_io.splent_feature_dataset.fair_metadata")
+    if not hasattr(fair, "dataset_license"):
+        pytest.skip("this dataset has no DATASET_LICENSE")
+    monkeypatch.setattr(fair, "dataset_license", lambda: fair.LICENSES["CC0-1.0"])
+
+    assert ZenodoService().build_metadata(_dataset())["license"] == "CC0-1.0"
+
+
 def test_build_metadata_includes_real_authors():
     authors = [
         SimpleNamespace(name="Ada", affiliation="Analytical Engine", orcid="0000-0001")
