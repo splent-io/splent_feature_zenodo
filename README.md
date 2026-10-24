@@ -8,20 +8,36 @@ product starts. What this feature provides and requires is listed in the
 `[tool.splent.contract]` section of `pyproject.toml`, which
 `splent feature:contract --write` keeps in sync with the source.
 
-This one is a client for Zenodo's deposition API. A hub that selects it
-publishes each dataset as a Zenodo record and gets its DOI; without it the
-datasets stay local. It owns no table and no page: the `dataset` feature
-drives a publication through it, from the service locator, without importing
-it.
+This one publishes a hub's datasets on Zenodo, each as a record with its
+DOI: it is a publication provider of the `dataset` feature (dataset's
+`DepositionProvider`, F5-2), next to `local_publication`. It owns no table
+and no page: dataset drives every publication through the provider, and
+never names this feature.
 
 ## What it provides
 
-- `ZenodoService`, registered in the service locator:
-  `create_new_deposition`, `upload_zip`, `publish_deposition`,
-  `get_deposition`, `get_doi`, `get_concept_doi`, `update_deposition`,
+- `ZenodoProvider` (`provider.py`), registered with dataset's
+  `register_deposition_provider` as `zenodo`, whose identifiers are DOIs.
+  `create` opens a deposition, `new_version` a draft of a new version with
+  the files of the one before deleted, `upload` sends the deposit's ZIP,
+  `publish` mints the DOI and answers it with the concept DOI,
+  `fetch_record` reads a deposition, `delete_unpublished` deletes a draft
+  (PB-3), `discard` drops an edit left open, and `update_metadata` edits,
+  updates and publishes again, discarding the edit when a step fails.
+- Its errors are dataset's provider errors (PB-4): `ZenodoValidationError`
+  is a `ProviderValidationError` (422), `ZenodoAuthError` and
+  `ZenodoConfigurationError` a `ProviderAuthError` (502),
+  `ZenodoUnavailableError` and `ZenodoTimeoutError` a `ProviderUnavailable`
+  (503), `ZenodoRateLimitedError` a `ProviderRateLimited` (503, with the
+  Retry-After Zenodo asked for).
+- `ZenodoService`, the client, registered in the service locator:
+  `create_deposition`, `create_new_deposition`, `upload_zip`,
+  `publish_deposition`, `get_deposition`, `get_doi`, `get_concept_doi`,
+  `update_deposition`, `discard_deposition`, `delete_deposition`,
   `create_new_version_draft`, `delete_all_deposition_files`,
-  `update_draft_metadata` and `build_metadata`, plus `is_configured()` and
-  `health()`.
+  `update_draft_metadata`, `metadata_for` and `build_metadata`, plus
+  `record_url`, `is_configured()` and `health()`. The provider uses the one
+  the locator has, so a refinement of it is the one that talks to Zenodo.
 - `GET /zenodo/test`, for signed-in users, which answers
   `{"success": true|false, "messages": [...]}`. The retry dialog of
   "My datasets" asks it before offering to publish again. It calls
@@ -109,6 +125,11 @@ ZENODO_KEYWORDS = ["uvlhub"]
 
 ## What a deposit says
 
+What a deposit says comes from dataset's `Deposit`, which it builds from
+the same fields and rules as the DataCite record of the dataset's landing
+(`fair_metadata.deposit_for`, PB-6); `test_provider.py` checks the two say
+the same. This feature adds what is Zenodo's own:
+
 - `upload_type` is always `dataset`. The publication type a dataset form
   asks for describes the article the dataset goes with, which travels as a
   related identifier (`isSupplementTo`), and only when its DOI can be read.
@@ -137,16 +158,21 @@ POST never is: a second create is a second deposition, and a second publish
 may be a second DOI. A read that timed out is not either, since it already
 waited as long as the hub will.
 
-These bound each call, not a publication, which still runs inside the
-user's request. A first publication is a create, an upload, a publish and
+These bound each call, not a publication. Since dataset 0.7.0 a
+publication runs in the background (the framework's task executor), and
+the request waits for it at most dataset's `DATASET_PUBLISH_WAIT` seconds;
+the paragraph below is about the run, and about a product that still runs
+an older dataset. A first publication is a create, an upload, a publish and
 two reads, for the DOI and the concept DOI, so with the defaults it can wait
 about four minutes before any retry: four calls of 5 + 30 s and an upload of
-5 + 90 s. A gunicorn or nginx timeout of 120 s cuts that short, and a worker
-killed after the publish leaves a DOI minted on Zenodo that the hub never
-stored. Until publications run as background jobs, a product either raises
-the worker's and the proxy's timeouts for the routes that publish above that
-sum, or lowers these settings to fit, knowing that a publish that times out
-may still have been accepted.
+5 + 90 s. With an older dataset that runs in the request, and a gunicorn or
+nginx timeout of 120 s cuts it short: a worker killed after the publish
+leaves a DOI minted on Zenodo that the hub never stored, so such a product
+raises the worker's and the proxy's timeouts for the routes that publish
+above that sum. With dataset 0.7.0 the request only waits, those timeouts
+only have to be above `DATASET_PUBLISH_WAIT`, and a run stopped half way
+(an RQ worker's timeout, a restart) is found by the next attempt and by
+dataset's `publication-reconcile`, which ask Zenodo first.
 
 Every failure is a `ZenodoError`. Each carries `user_message`, a sentence a
 page or an API response can show, and `http_status`, the status a route of

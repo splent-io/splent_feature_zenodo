@@ -36,7 +36,7 @@ cli_version = "1.25.1"
 # and provides.routes_manual (routes built from configuration at
 # registration time, which have no literal path to find in source).
 [tool.splent.contract]
-description = "Zenodo deposition client: publishes a hub's datasets and gets their DOIs (the sandbox outside production)"
+description = "Zenodo as a publication provider of dataset: deposits a hub's datasets and gets their DOIs (the sandbox outside production)"
 archetype = "light"
 
 [tool.splent.contract.provides]
@@ -51,7 +51,7 @@ translations = []
 docker     = []
 
 [tool.splent.contract.requires]
-features = ["auth", "dataset"]
+features = ["auth", "dataset>=0.7.0"]
 env_vars = ["ZENODO_ACCESS_RIGHT", "ZENODO_ACCESS_TOKEN", "ZENODO_ALLOW_PRODUCTION", "ZENODO_API_URL", "ZENODO_COMMUNITY", "ZENODO_CONNECT_TIMEOUT", "ZENODO_KEYWORDS", "ZENODO_MAX_RETRIES", "ZENODO_READ_TIMEOUT", "ZENODO_UPLOAD_TIMEOUT"]
 signals  = []
 
@@ -112,7 +112,19 @@ ZENODO_MAX_RETRIES = 2
 ZENODO_KEYWORDS = []
 # The identifier of a Zenodo community each deposit asks to join, such as
 # the hub's own. The community's curators accept or decline each request.
-# Empty asks to join none.
+# Empty asks to join none (D22: whether uvlhub has one is its owner's call).
 ZENODO_COMMUNITY = ""
 # open, or closed for records whose files only their owner sees on Zenodo.
 ZENODO_ACCESS_RIGHT = "open"
+
+# ── Parameters ────────────────────────────────────────────────────────────────
+# The type and limits of what a deposit says beyond the dataset (PB-6), which
+# product:validate checks a product's value against and the framework (1.22.0
+# and later) resolves at boot: default < product < environment. derivation:
+# the product decides them; an environment that changes them is drift. The
+# token, the API and the timeouts are the deployment's, and config.py reads
+# them as before.
+[tool.splent.config_schema]
+ZENODO_KEYWORDS = { type = "list", items = "str", bind = "derivation", help = "Keywords every deposit gets after the dataset's own tags, such as the hub's name." }
+ZENODO_COMMUNITY = { type = "str", pattern = "[a-z0-9][a-z0-9_-]*", bind = "derivation", help = "The Zenodo community each deposit asks to join. Empty asks to join none." }
+ZENODO_ACCESS_RIGHT = { type = "enum", choices = ["open", "closed"], bind = "derivation", help = "open, or closed for records whose files only their owner sees on Zenodo." }

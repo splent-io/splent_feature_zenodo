@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 import requests
@@ -9,21 +10,25 @@ from flask import current_app, has_app_context
 
 from splent_framework.managers.config_manager import resolve_config_name
 
+from splent_io.splent_feature_dataset.fair_metadata import (
+    article_identifier,
+    deposit_for,
+    provenance_note,
+)
 from splent_io.splent_feature_dataset.models import DataSet
+from splent_io.splent_feature_dataset.publication import (
+    DOI,
+    Creator,
+    Deposit,
+    ProviderAuthError,
+    ProviderError,
+    ProviderRateLimited,
+    ProviderUnavailable,
+    ProviderValidationError,
+)
 from splent_io.splent_feature_zenodo.config import read_settings
 
 logger = logging.getLogger(__name__)
-
-
-def deposit_license() -> str:
-    """The license a deposit names: the one every dataset of the hub is
-    published under, dataset's DATASET_LICENSE (its fair_metadata, dataset
-    0.6.0 and later), or CC-BY-4.0 with an older dataset, as before."""
-    try:
-        from splent_io.splent_feature_dataset.fair_metadata import dataset_license
-    except ImportError:
-        return "CC-BY-4.0"
-    return dataset_license().spdx
 
 
 # Mirrors the width of ds_meta_data.dataset_concept_doi.
@@ -63,7 +68,7 @@ RETRY_BACKOFF_SECONDS = 1.0
 RETRY_AFTER_LIMIT_SECONDS = 10
 
 
-class ZenodoError(Exception):
+class ZenodoError(ProviderError):
     """Something Zenodo did not do. Every error this client raises is one.
 
     ``str()`` is the detail for the log, Zenodo's own answer included when
@@ -71,6 +76,10 @@ class ZenodoError(Exception):
     show, and ``http_status`` the status a route of the hub answers with:
     the caller translates, this client knows nothing about the request that
     led to it.
+
+    Each one is also the ProviderError of its kind (dataset's
+    publication.py, PB-4), so the dataset feature, which publishes through
+    any provider, catches them without knowing this one.
     """
 
     user_message = "Zenodo could not complete the request."
@@ -79,16 +88,14 @@ class ZenodoError(Exception):
     def __init__(
         self, message=None, *, status_code=None, details=None, user_message=None
     ):
-        super().__init__(message or self.user_message)
+        super().__init__(message or self.user_message, user_message=user_message)
         # What Zenodo answered, or None when it did not answer at all.
         self.status_code = status_code
         # Zenodo's error body, or what went wrong on the way to it.
         self.details = details
-        if user_message:
-            self.user_message = user_message
 
 
-class ZenodoUnavailableError(ZenodoError):
+class ZenodoUnavailableError(ZenodoError, ProviderUnavailable):
     """Zenodo did not answer, or failed on its side (5xx). Worth trying later."""
 
     user_message = "Zenodo is currently unavailable."
@@ -101,7 +108,7 @@ class ZenodoTimeoutError(ZenodoUnavailableError):
     user_message = "Zenodo did not answer in time. Please try again later."
 
 
-class ZenodoRateLimitedError(ZenodoUnavailableError):
+class ZenodoRateLimitedError(ZenodoUnavailableError, ProviderRateLimited):
     """Zenodo answered 429: the hub sent too many requests."""
 
     user_message = (
@@ -115,7 +122,7 @@ class ZenodoRateLimitedError(ZenodoUnavailableError):
         self.retry_after = retry_after
 
 
-class ZenodoConfigurationError(ZenodoError):
+class ZenodoConfigurationError(ZenodoError, ProviderAuthError):
     """The hub's Zenodo setup is wrong, and only an operator can fix it."""
 
     user_message = (
@@ -130,7 +137,7 @@ class ZenodoAuthError(ZenodoConfigurationError):
     without the deposit:write and deposit:actions scopes."""
 
 
-class ZenodoValidationError(ZenodoError):
+class ZenodoValidationError(ZenodoError, ProviderValidationError):
     """Zenodo refused what was sent (400 or 422), usually the metadata.
 
     ``user_message`` lists the fields Zenodo complained about, so the person
@@ -178,12 +185,10 @@ def _pause(seconds: float) -> None:
     time.sleep(seconds)
 
 
-def _site_name() -> str:
-    """The product's name, SITE_NAME as the theme sets it, or an empty
-    string without one or outside an app."""
-    if not has_app_context():
-        return ""
-    return str(current_app.config.get("SITE_NAME") or "").strip()
+def _relation(relation: str) -> str:
+    """A DataCite relation type as Zenodo writes it: IsSupplementTo is
+    isSupplementTo."""
+    return relation[:1].lower() + relation[1:]
 
 
 class ZenodoService:
@@ -450,18 +455,34 @@ class ZenodoService:
     def build_metadata(
         self, dataset: DataSet, anonymous: bool = False, version: str = None
     ) -> dict:
-        """The deposition metadata Zenodo receives for ``dataset``.
-
-        Nothing in it names a product: the keywords, the community and the
-        access right a hub adds come from its configuration, and the
-        provenance note names SITE_NAME.
+        """The deposition metadata Zenodo receives for ``dataset``: its
+        Deposit, the record dataset builds from the same source as its FAIR
+        metadata (fair_metadata.deposit_for, PB-6), in Zenodo's words
+        (metadata_for).
 
         A dataset that is anonymous is deposited anonymously whatever the
         caller passes (DS-3): ``anonymous`` can make a record anonymous,
-        never name the authors of one that is.
+        never name the authors of one that is. ``version`` replaces the
+        dataset's version number.
         """
-        meta = dataset.ds_meta_data
-        anonymous = bool(anonymous) or self._is_anonymous(dataset)
+        deposit = deposit_for(dataset)
+        if anonymous and not deposit.anonymous:
+            deposit = replace(
+                deposit, creators=(Creator("Anonymous"),), anonymous=True, notes=None
+            )
+        if version is not None:
+            deposit = replace(deposit, version=str(version))
+        return self.metadata_for(deposit)
+
+    def metadata_for(self, deposit: Deposit) -> dict:
+        """What Zenodo is sent for ``deposit``.
+
+        Nothing in it names a product: the keywords, the community and the
+        access right a hub adds come from its configuration. The record is
+        a dataset (upload_type), whatever the article it goes with is, and
+        that article travels as a related identifier, by its DOI only: an
+        address Zenodo cannot read would refuse the whole record.
+        """
         access_right = str(self.settings["ZENODO_ACCESS_RIGHT"] or "").lower()
         if access_right not in ACCESS_RIGHTS:
             raise ZenodoConfigurationError(
@@ -469,38 +490,32 @@ class ZenodoService:
                 f"{' or '.join(sorted(ACCESS_RIGHTS))}."
             )
 
-        if anonymous or not meta.authors:
-            creators = [{"name": "Anonymous"}]
-        else:
-            creators = [
+        metadata = {
+            "title": deposit.title,
+            "upload_type": deposit.resource_type,
+            "description": deposit.description,
+            "creators": [
                 {
-                    "name": author.name,
+                    "name": creator.name,
                     **(
-                        {"affiliation": author.affiliation}
-                        if author.affiliation
+                        {"affiliation": creator.affiliation}
+                        if creator.affiliation
                         else {}
                     ),
-                    **({"orcid": author.orcid} if author.orcid else {}),
+                    **({"orcid": creator.orcid} if creator.orcid else {}),
                 }
-                for author in meta.authors
-            ]
-
-        metadata = {
-            "title": meta.title,
-            # A hub deposits datasets. The publication type describes the
-            # article a dataset goes with, which is a related identifier
-            # below. uvlhub sent it as the record's own type, so every
-            # dataset was catalogued as a journal article, and one without a
-            # publication type was refused after it was saved locally.
-            "upload_type": "dataset",
-            "description": meta.description,
-            "creators": creators,
-            "keywords": self.build_keywords(meta.tags),
+                for creator in deposit.creators
+            ],
+            "keywords": self.build_keywords(deposit.keywords),
             "access_right": access_right,
-            "license": deposit_license(),
+            "license": deposit.license,
         }
 
-        related = self.build_related_identifiers(meta)
+        related = [
+            {"identifier": item.identifier, "relation": _relation(item.relation)}
+            for item in deposit.related
+            if item.scheme == DOI
+        ]
         if related:
             metadata["related_identifiers"] = related
 
@@ -508,44 +523,30 @@ class ZenodoService:
         if community:
             metadata["communities"] = [{"identifier": community}]
 
-        version_tag = (
-            version
-            if version is not None
-            else getattr(dataset, "dataset_version", None)
-        )
-        if version_tag:
-            metadata["version"] = str(version_tag)
+        if deposit.version:
+            metadata["version"] = str(deposit.version)
 
-        # An anonymous record names nobody, so it makes no claim about
-        # anybody to trace, and the account id would undo the anonymity.
-        provenance = None if anonymous else self.build_api_provenance_note(dataset)
-        if provenance:
-            metadata["notes"] = provenance
+        if deposit.notes:
+            metadata["notes"] = deposit.notes
 
         return metadata
 
-    @staticmethod
-    def _is_anonymous(dataset) -> bool:
-        """Whether ``dataset`` names nobody, read from the dataset itself:
-        its visibility, or the flag of its metadata for a dataset feature
-        older than the lifecycle."""
-        is_anonymous = getattr(dataset, "is_anonymous", None)
-        if callable(is_anonymous):
-            return is_anonymous() is True
-        return getattr(dataset.ds_meta_data, "dataset_anonymous", False) is True
-
-    def build_keywords(self, tags: str | None) -> list[str]:
-        """The dataset's tags and then ZENODO_KEYWORDS, each once.
+    def build_keywords(self, tags) -> list[str]:
+        """The dataset's keywords (its tags, normalized as every record of
+        it names them) and then ZENODO_KEYWORDS, each once.
 
         Trimmed, without blanks, and compared regardless of case, so a hub
-        keyword the user already typed as a tag is not repeated.
+        keyword the user already typed as a tag is not repeated. ``tags``
+        is the comma separated column or the keywords of a Deposit.
         """
+        if isinstance(tags, str) or tags is None:
+            tags = (tags or "").split(",")
         extra = self.settings["ZENODO_KEYWORDS"]
         if isinstance(extra, str):
             extra = extra.split(",")
         keywords, seen = [], set()
-        for keyword in [*(tags or "").split(","), *(extra or [])]:
-            keyword = str(keyword).strip()
+        for keyword in [*tags, *(extra or [])]:
+            keyword = " ".join(str(keyword).split())
             if keyword and keyword.casefold() not in seen:
                 seen.add(keyword.casefold())
                 keywords.append(keyword)
@@ -553,46 +554,18 @@ class ZenodoService:
 
     @staticmethod
     def build_related_identifiers(meta) -> list[dict]:
-        """The article the dataset supplements, by its DOI.
-
-        The same relation the dataset page declares in its DataCite metadata
-        (IsSupplementTo). The publication DOI field also takes an address,
-        so only a value with a DOI in it is sent: Zenodo refuses an
-        identifier it cannot read, and that would refuse the whole record.
-        """
-        match = DOI_PATTERN.search(getattr(meta, "publication_doi", None) or "")
-        if not match:
+        """The article the dataset supplements, by its DOI, as Zenodo is
+        sent it (the IsSupplementTo of the dataset's DataCite metadata)."""
+        article = article_identifier(meta)
+        if not article or article[1] != DOI:
             return []
-        return [{"identifier": match.group(0), "relation": "isSupplementTo"}]
+        return [{"identifier": article[0], "relation": "isSupplementTo"}]
 
     @staticmethod
     def build_api_provenance_note(dataset: DataSet) -> str | None:
-        """Say, on the record itself, who published it through the API.
-
-        Author credit sent by an API client is a claim about somebody else, and
-        a Zenodo DOI is permanent. Without this the record carries a name and
-        possibly an ORCID with no indication of where the attribution came
-        from, so it can be neither traced nor contested. Web uploads are
-        already attributed to the account that filled the form, and get no
-        note. Only the account id is published: it identifies the publisher for
-        the hub's staff without putting an email address on a public page.
-        The hub is named by SITE_NAME, and without one it is "the hub".
-        """
-        publisher_id = getattr(dataset.ds_meta_data, "api_publisher_user_id", None)
-        if not isinstance(publisher_id, int):
-            return None
-        site = _site_name()
-        if not site:
-            return (
-                f"Published through the hub's API by account {publisher_id}. "
-                "The author credit on this record was supplied by that client "
-                "and is not verified by the hub."
-            )
-        return (
-            f"Published through the {site} API by {site} account {publisher_id}. "
-            "The author credit on this record was supplied by that client and "
-            f"is not verified by {site}."
-        )
+        """Who published ``dataset`` through the API, as its record says it
+        (dataset's fair_metadata.provenance_note)."""
+        return provenance_note(dataset)
 
     def create_new_deposition(self, dataset: DataSet, anonymous: bool = False) -> dict:
         """
@@ -607,14 +580,15 @@ class ZenodoService:
         """
 
         logger.info(f"Dataset sending to Zenodo (anonymous: {anonymous})")
-        metadata = self.build_metadata(dataset, anonymous=anonymous)
+        return self.create_deposition(self.build_metadata(dataset, anonymous=anonymous))
 
-        data = {"metadata": metadata}
-
+    def create_deposition(self, metadata: dict) -> dict:
+        """Create a draft deposition holding ``metadata``, and answer it as
+        Zenodo returns it, with its id. Never sent twice (a POST)."""
         response = self._request(
             "POST",
             self.ZENODO_API_URL,
-            json=data,
+            json={"metadata": metadata},
             headers=self.headers,
         )
         self._raise_for_zenodo_response(
@@ -626,10 +600,11 @@ class ZenodoService:
         return self._answer(response, "Failed to create deposition")
 
     def upload_zip(
-        self, dataset: DataSet, deposition_id: int, zip_path: str
+        self, dataset: DataSet | None, deposition_id: int, zip_path: str
     ) -> dict | None:
         """
-        Upload the ZIP of a dataset's files to a Zenodo deposition.
+        Upload the ZIP of a dataset's files to a Zenodo deposition, under
+        its own name. ``dataset`` is not read: the ZIP is the dataset's.
 
         Returns the file as Zenodo describes it, or None when its answer
         cannot be read: the file is there all the same.
@@ -716,28 +691,79 @@ class ZenodoService:
             failure_message="Failed to change deposition to editable draft",
         )
 
-        # Step 2: Update the deposition metadata
-        data = {"metadata": metadata}
-        update_url = f"{self.ZENODO_API_URL}/{deposition_id}"
-        logger.info(f"Zenodo update URL: {update_url}")
-        update_response = self._request(
-            "PUT",
-            update_url,
-            json=data,
-            headers=self.headers,
-        )
-        self._raise_for_zenodo_response(
-            update_response,
-            expected_status=200,
-            failure_message="Failed to update deposition",
-        )
+        try:
+            # Step 2: Update the deposition metadata
+            data = {"metadata": metadata}
+            update_url = f"{self.ZENODO_API_URL}/{deposition_id}"
+            logger.info(f"Zenodo update URL: {update_url}")
+            update_response = self._request(
+                "PUT",
+                update_url,
+                json=data,
+                headers=self.headers,
+            )
+            self._raise_for_zenodo_response(
+                update_response,
+                expected_status=200,
+                failure_message="Failed to update deposition",
+            )
 
-        # Step 3: Re-publish deposition
-        self.publish_deposition(deposition_id=deposition_id)
+            # Step 3: Re-publish deposition
+            self.publish_deposition(deposition_id=deposition_id)
+        except ZenodoError:
+            # The record is left as it was published, not open for editing
+            # with half of the change in it (PB-3).
+            self._discard_quietly(deposition_id)
+            raise
 
         return self._answer(
             update_response, "Failed to update deposition", required=False
         )
+
+    def discard_deposition(self, deposition_id: int) -> None:
+        """Drop the changes of a published deposition open for editing: it
+        stays as it was published."""
+        response = self._request(
+            "POST",
+            f"{self.ZENODO_API_URL}/{deposition_id}/actions/discard",
+            headers=self.headers,
+            retry=False,
+        )
+        self._raise_for_zenodo_response(
+            response,
+            expected_status=(200, 201),
+            failure_message=f"Failed to discard the edit of deposition {deposition_id}",
+        )
+
+    def _discard_quietly(self, deposition_id) -> None:
+        try:
+            self.discard_deposition(deposition_id)
+        except ZenodoError as exc:
+            logger.error(
+                "[ZENODO] Deposition %s stays open for editing: %s", deposition_id, exc
+            )
+
+    def delete_deposition(self, deposition_id: int) -> None:
+        """Delete a deposition that was never published (PB-3). One already
+        gone (404, 410) counts as deleted: a DELETE is sent again after a
+        failed connection, and the first one may have arrived. Zenodo
+        refuses to delete a published one."""
+        response = self._request(
+            "DELETE",
+            f"{self.ZENODO_API_URL}/{deposition_id}",
+            headers=self.auth_headers,
+        )
+        self._raise_for_zenodo_response(
+            response,
+            expected_status=(200, 201, 202, 204, 404, 410),
+            failure_message=f"Failed to delete deposition {deposition_id}",
+        )
+
+    def record_url(self, deposition_id) -> str:
+        """The page of the record on the Zenodo the hub uses (production or
+        the sandbox), read off ZENODO_API_URL."""
+        parts = urlsplit(self.ZENODO_API_URL)
+        return f"{parts.scheme or 'https'}://{parts.netloc}/records/{deposition_id}"
 
     def get_deposition(self, deposition_id: int) -> dict:
         """
