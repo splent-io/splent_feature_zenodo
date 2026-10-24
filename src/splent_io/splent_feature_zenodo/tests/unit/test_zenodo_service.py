@@ -479,6 +479,33 @@ def test_an_anonymous_record_carries_no_provenance_note():
     assert metadata["creators"] == [{"name": "Anonymous"}]
 
 
+def test_an_anonymous_dataset_is_deposited_anonymously_whatever_the_caller_says():
+    # The anonymity is the dataset's, not the request's (DS-3): a caller
+    # that forgets anonymous=True names nobody, and leaves no account id.
+    dataset = _dataset(
+        authors=[SimpleNamespace(name="Ada", affiliation=None, orcid=None)]
+    )
+    dataset.ds_meta_data.api_publisher_user_id = 42
+    dataset.is_anonymous = lambda: True
+
+    with _site("uvlhub"):
+        metadata = ZenodoService().build_metadata(dataset, anonymous=False)
+
+    assert metadata["creators"] == [{"name": "Anonymous"}]
+    assert "notes" not in metadata
+
+
+def test_the_flag_of_an_older_dataset_feature_counts_too():
+    dataset = _dataset(
+        authors=[SimpleNamespace(name="Ada", affiliation=None, orcid=None)]
+    )
+    dataset.ds_meta_data.dataset_anonymous = True
+
+    metadata = ZenodoService().build_metadata(dataset)
+
+    assert metadata["creators"] == [{"name": "Anonymous"}]
+
+
 def test_build_metadata_adds_no_provenance_note_for_a_web_upload():
     dataset = _dataset()
     dataset.ds_meta_data.api_publisher_user_id = None

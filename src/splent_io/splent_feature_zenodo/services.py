@@ -443,8 +443,13 @@ class ZenodoService:
         Nothing in it names a product: the keywords, the community and the
         access right a hub adds come from its configuration, and the
         provenance note names SITE_NAME.
+
+        A dataset that is anonymous is deposited anonymously whatever the
+        caller passes (DS-3): ``anonymous`` can make a record anonymous,
+        never name the authors of one that is.
         """
         meta = dataset.ds_meta_data
+        anonymous = bool(anonymous) or self._is_anonymous(dataset)
         access_right = str(self.settings["ZENODO_ACCESS_RIGHT"] or "").lower()
         if access_right not in ACCESS_RIGHTS:
             raise ZenodoConfigurationError(
@@ -506,6 +511,16 @@ class ZenodoService:
             metadata["notes"] = provenance
 
         return metadata
+
+    @staticmethod
+    def _is_anonymous(dataset) -> bool:
+        """Whether ``dataset`` names nobody, read from the dataset itself:
+        its visibility, or the flag of its metadata for a dataset feature
+        older than the lifecycle."""
+        is_anonymous = getattr(dataset, "is_anonymous", None)
+        if callable(is_anonymous):
+            return is_anonymous() is True
+        return getattr(dataset.ds_meta_data, "dataset_anonymous", False) is True
 
     def build_keywords(self, tags: str | None) -> list[str]:
         """The dataset's tags and then ZENODO_KEYWORDS, each once.
