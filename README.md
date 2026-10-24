@@ -113,7 +113,9 @@ ZENODO_KEYWORDS = ["uvlhub"]
   asks for describes the article the dataset goes with, which travels as a
   related identifier (`isSupplementTo`), and only when its DOI can be read.
 - `creators` are the dataset's authors, or a single "Anonymous" for an
-  anonymous dataset.
+  anonymous dataset. The anonymity is read from the dataset itself, so a
+  caller that passes `anonymous=False` for an anonymous dataset still
+  deposits it anonymously.
 - `keywords` are the dataset's tags and then `ZENODO_KEYWORDS`, trimmed,
   without blanks, each once regardless of case.
 - `access_right` comes from `ZENODO_ACCESS_RIGHT`, `communities` from
