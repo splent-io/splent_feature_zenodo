@@ -45,7 +45,7 @@ blueprints = ["zenodo_bp"]
 models     = []
 commands   = []
 hooks      = []
-services   = ["ZenodoService"]
+services   = ["ZenodoProvider", "ZenodoService"]
 signals    = []
 translations = []
 docker     = []
@@ -56,7 +56,7 @@ env_vars = ["ZENODO_ACCESS_RIGHT", "ZENODO_ACCESS_TOKEN", "ZENODO_ALLOW_PRODUCTI
 signals  = []
 
 [tool.splent.contract.extensible]
-services  = ["ZenodoService"]
+services  = ["ZenodoProvider", "ZenodoService"]
 templates = []
 models    = []
 hooks     = []
@@ -118,13 +118,21 @@ ZENODO_COMMUNITY = ""
 ZENODO_ACCESS_RIGHT = "open"
 
 # ── Parameters ────────────────────────────────────────────────────────────────
-# The type and limits of what a deposit says beyond the dataset (PB-6), which
-# product:validate checks a product's value against and the framework (1.22.0
-# and later) resolves at boot: default < product < environment. derivation:
-# the product decides them; an environment that changes them is drift. The
-# token, the API and the timeouts are the deployment's, and config.py reads
-# them as before.
+# The type and limits of every setting, which product:validate checks a
+# product's value against and the framework (1.22.0 and later) resolves at
+# boot: default < product < environment. derivation: the product decides what
+# a deposit says beyond the dataset (PB-6), and an environment that changes it
+# is drift. deploy: the token, the API, the switch for zenodo.org and the
+# timeouts are the deployment's, set in its .env; config.py reads them as
+# before.
 [tool.splent.config_schema]
+ZENODO_ACCESS_TOKEN = { type = "secret", default = "", bind = "deploy", help = "A personal access token with the deposit:write and deposit:actions scopes." }
+ZENODO_API_URL = { type = "str", bind = "deploy", help = "The deposition API. Empty: zenodo.org in production, the sandbox anywhere else." }
+ZENODO_ALLOW_PRODUCTION = { type = "bool", bind = "deploy", help = "Whether calls to zenodo.org are allowed, in production too." }
+ZENODO_CONNECT_TIMEOUT = { type = "float", min = 0.1, bind = "deploy", help = "Seconds to wait for Zenodo to accept a connection." }
+ZENODO_READ_TIMEOUT = { type = "float", min = 0.1, bind = "deploy", help = "Seconds to wait for Zenodo's answer to any call but the upload." }
+ZENODO_UPLOAD_TIMEOUT = { type = "float", min = 0.1, bind = "deploy", help = "Seconds to wait for Zenodo's answer once the ZIP is sent." }
+ZENODO_MAX_RETRIES = { type = "int", min = 0, bind = "deploy", help = "Times a read, an update or a delete is sent again after a failed connection or a 429, 502, 503 or 504." }
 ZENODO_KEYWORDS = { type = "list", items = "str", bind = "derivation", help = "Keywords every deposit gets after the dataset's own tags, such as the hub's name." }
 ZENODO_COMMUNITY = { type = "str", pattern = "[a-z0-9][a-z0-9_-]*", bind = "derivation", help = "The Zenodo community each deposit asks to join. Empty asks to join none." }
 ZENODO_ACCESS_RIGHT = { type = "enum", choices = ["open", "closed"], bind = "derivation", help = "open, or closed for records whose files only their owner sees on Zenodo." }
