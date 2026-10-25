@@ -12,8 +12,6 @@ license-files = ["COPYING", "COPYING.LESSER"]
 
 dependencies = [
     "splent_framework>=1.20.0",
-    # A floor with the security fixes, and no exact pin: the product's lock
-    # pins the version, and a pin here would block a patched release.
     "requests>=2.33,<3",
 ]
 
@@ -28,13 +26,6 @@ exclude = ["*.tests", "*.tests.*"]
 [tool.splent]
 cli_version = "1.25.1"
 
-# ── Feature Contract (auto-generated) ────────────────────────────────────────
-# Run `splent feature:contract --write` to refresh it from the source.
-# A refresh keeps description, category, tags, env,
-# requires.features_manual (dependencies invisible to static analysis),
-# requires.features_optional (what the scan infers is added to it)
-# and provides.routes_manual (routes built from configuration at
-# registration time, which have no literal path to find in source).
 [tool.splent.contract]
 description = "Zenodo as a publication provider of dataset: deposits a hub's datasets and gets their DOIs (the sandbox outside production)"
 archetype = "light"
@@ -62,20 +53,6 @@ models    = []
 hooks     = []
 routes    = true
 
-# ── Configuration ─────────────────────────────────────────────────────────────
-# What this feature reads from the environment, and what it falls back to.
-# One line per variable, the value being the default.
-#
-# This is where a default belongs, whether or not the feature ships a
-# container: docker/.env.example only exists for features that bring a
-# service, and a setting is not infrastructure. A product overrides any of
-# these in its own [tool.splent.config]; it never copies the ones it agrees
-# with. `splent product:env --merge` and `splent product:build` both read
-# this, so dev and deploy see the same values.
-#
-# Types map to what an env file can hold: true becomes "true", a list
-# becomes a comma separated string. Keys ending in _HOST_PORT get the
-# product's port offset, so two products can run at once.
 [tool.splent.config]
 # A personal access token of the account that owns the hub's records, with
 # the deposit:write and deposit:actions scopes. Create it under Applications
@@ -117,14 +94,6 @@ ZENODO_COMMUNITY = ""
 # open, or closed for records whose files only their owner sees on Zenodo.
 ZENODO_ACCESS_RIGHT = "open"
 
-# ── Parameters ────────────────────────────────────────────────────────────────
-# The type and limits of every setting, which product:validate checks a
-# product's value against and the framework (1.22.0 and later) resolves at
-# boot: default < product < environment. derivation: the product decides what
-# a deposit says beyond the dataset (PB-6), and an environment that changes it
-# is drift. deploy: the token, the API, the switch for zenodo.org and the
-# timeouts are the deployment's, set in its .env; config.py reads them as
-# before.
 [tool.splent.config_schema]
 ZENODO_ACCESS_TOKEN = { type = "secret", default = "", bind = "deploy", help = "A personal access token with the deposit:write and deposit:actions scopes." }
 ZENODO_API_URL = { type = "str", bind = "deploy", help = "The deposition API. Empty: zenodo.org in production, the sandbox anywhere else." }
