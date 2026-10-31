@@ -141,10 +141,12 @@ def test_each_zenodo_error_is_the_provider_error_of_its_kind(error, kind, status
 
 
 @patch(REQUEST)
-def test_create_opens_a_draft_with_the_deposit_and_answers_its_id(mock_request):
+def test_create_opens_a_draft_with_the_deposit_and_answers_its_id(
+    mock_request, zenodo_app
+):
     mock_request.return_value = _response(201, {"id": 31})
 
-    with Flask(__name__).app_context():
+    with zenodo_app().app_context():
         record_id = ZenodoProvider().create(_deposit())
 
     assert record_id == "31"
@@ -156,7 +158,9 @@ def test_create_opens_a_draft_with_the_deposit_and_answers_its_id(mock_request):
 
 
 @patch(REQUEST)
-def test_a_new_version_is_a_draft_emptied_of_the_files_before_it(mock_request):
+def test_a_new_version_is_a_draft_emptied_of_the_files_before_it(
+    mock_request, zenodo_app
+):
     mock_request.side_effect = [
         _response(201, {"links": {"latest_draft": f"{API}/32"}}),
         _response(200, [{"id": "f1"}, {"id": "f2"}]),
@@ -165,7 +169,7 @@ def test_a_new_version_is_a_draft_emptied_of_the_files_before_it(mock_request):
         _response(200, {"id": 32}),
     ]
 
-    with Flask(__name__).app_context():
+    with zenodo_app().app_context():
         draft = ZenodoProvider().new_version("9", _deposit())
 
     assert draft == "32"
@@ -179,7 +183,7 @@ def test_a_new_version_is_a_draft_emptied_of_the_files_before_it(mock_request):
 
 
 @patch(REQUEST)
-def test_a_new_version_that_cannot_be_made_right_is_deleted(mock_request):
+def test_a_new_version_that_cannot_be_made_right_is_deleted(mock_request, zenodo_app):
     """PB-3: nothing has recorded the draft yet, so it is deleted here."""
     mock_request.side_effect = [
         _response(201, {"links": {"latest_draft": f"{API}/33"}}),
@@ -188,19 +192,19 @@ def test_a_new_version_that_cannot_be_made_right_is_deleted(mock_request):
     ]
 
     with pytest.raises(ProviderUnavailable):
-        with Flask(__name__).app_context():
+        with zenodo_app().app_context():
             ZenodoProvider().new_version("9", _deposit())
 
     assert _calls(mock_request)[-1] == ("DELETE", f"{API}/33")
 
 
 @patch(REQUEST)
-def test_the_upload_sends_the_package(mock_request, tmp_path):
+def test_the_upload_sends_the_package(mock_request, tmp_path, zenodo_app):
     archive = tmp_path / "dataset_1.zip"
     archive.write_bytes(b"PK")
     mock_request.return_value = _response(201, {"id": "file"})
 
-    with Flask(__name__).app_context():
+    with zenodo_app().app_context():
         ZenodoProvider().upload(
             "31", DepositPackage(str(archive), archive.name, (), 2, "0" * 64)
         )
@@ -210,7 +214,9 @@ def test_the_upload_sends_the_package(mock_request, tmp_path):
 
 
 @patch(REQUEST)
-def test_publish_answers_the_record_with_its_doi_and_concept_doi(mock_request):
+def test_publish_answers_the_record_with_its_doi_and_concept_doi(
+    mock_request, zenodo_app
+):
     mock_request.return_value = _response(
         202,
         {
@@ -221,7 +227,7 @@ def test_publish_answers_the_record_with_its_doi_and_concept_doi(mock_request):
         },
     )
 
-    with Flask(__name__).app_context():
+    with zenodo_app().app_context():
         record = ZenodoProvider().publish("31")
 
     assert (record.published, record.pid, record.concept_pid) == (
@@ -233,7 +239,7 @@ def test_publish_answers_the_record_with_its_doi_and_concept_doi(mock_request):
 
 @patch(REQUEST)
 def test_a_publish_whose_answer_cannot_be_read_is_published_without_its_doi(
-    mock_request,
+    mock_request, zenodo_app
 ):
     """The DOI is minted all the same: the orchestrator asks for it."""
     mock_request.return_value = SimpleNamespace(
@@ -243,20 +249,20 @@ def test_a_publish_whose_answer_cannot_be_read_is_published_without_its_doi(
         headers={},
     )
 
-    with Flask(__name__).app_context():
+    with zenodo_app().app_context():
         record = ZenodoProvider().publish("31")
 
     assert (record.published, record.pid) == (True, None)
 
 
 @patch(REQUEST)
-def test_fetch_record_tells_a_draft_from_a_published_record(mock_request):
+def test_fetch_record_tells_a_draft_from_a_published_record(mock_request, zenodo_app):
     mock_request.side_effect = [
         _response(200, {"id": 31, "submitted": False, "doi": ""}),
         _response(200, {"id": 31, "submitted": True, "doi": "10.5072/zenodo.31"}),
     ]
 
-    with Flask(__name__).app_context():
+    with zenodo_app().app_context():
         draft, published = (
             ZenodoProvider().fetch_record("31"),
             ZenodoProvider().fetch_record("31"),
@@ -269,18 +275,18 @@ def test_fetch_record_tells_a_draft_from_a_published_record(mock_request):
 @pytest.mark.parametrize("status", [204, 404, 410])
 @patch(REQUEST)
 def test_delete_unpublished_deletes_and_a_draft_already_gone_counts(
-    mock_request, status
+    mock_request, status, zenodo_app
 ):
     mock_request.return_value = _response(status)
 
-    with Flask(__name__).app_context():
+    with zenodo_app().app_context():
         ZenodoProvider().delete_unpublished("31")
 
     assert _calls(mock_request) == [("DELETE", f"{API}/31")]
 
 
 @patch(REQUEST)
-def test_a_metadata_change_that_fails_half_way_is_discarded(mock_request):
+def test_a_metadata_change_that_fails_half_way_is_discarded(mock_request, zenodo_app):
     """PB-3: the record is left as it was published, not open for editing."""
     mock_request.side_effect = [
         _response(201),
@@ -289,7 +295,7 @@ def test_a_metadata_change_that_fails_half_way_is_discarded(mock_request):
     ]
 
     with pytest.raises(ProviderValidationError):
-        with Flask(__name__).app_context():
+        with zenodo_app().app_context():
             ZenodoProvider().update_metadata("9", _deposit())
 
     assert _calls(mock_request) == [
@@ -299,31 +305,30 @@ def test_a_metadata_change_that_fails_half_way_is_discarded(mock_request):
     ]
 
 
-def test_the_record_is_on_the_zenodo_the_hub_uses(monkeypatch):
-    with Flask(__name__).app_context():
+def test_the_record_is_on_the_zenodo_the_hub_uses(monkeypatch, zenodo_app):
+    with zenodo_app().app_context():
         assert ZenodoProvider().record_url("31") == (
             "https://sandbox.zenodo.org/records/31"
         )
-        monkeypatch.setenv(
-            "ZENODO_API_URL", "https://zenodo.org/api/deposit/depositions"
-        )
-        monkeypatch.setenv("ZENODO_ALLOW_PRODUCTION", "true")
+    monkeypatch.setenv("ZENODO_API_URL", "https://zenodo.org/api/deposit/depositions")
+    monkeypatch.setenv("ZENODO_ALLOW_PRODUCTION", "true")
+    with zenodo_app().app_context():
         assert ZenodoProvider().record_url("31") == "https://zenodo.org/records/31"
-
-    assert ZenodoProvider().deposition_id("31") == 31
+        assert ZenodoProvider().deposition_id("31") == 31
 
 
 # ── What a deposit says (PB-6) ───────────────────────────────────────────────
 
 
-def test_a_deposit_says_what_the_datacite_record_of_the_hub_says(monkeypatch):
+def test_a_deposit_says_what_the_datacite_record_of_the_hub_says(
+    monkeypatch, zenodo_app
+):
     """The same source as the FAIR metadata, field by field. Zenodo adds
     what is its own (its keywords, community and access right), and is sent
     the article only by its DOI."""
     monkeypatch.setenv("ZENODO_KEYWORDS", "uvlhub")
     monkeypatch.setenv("ZENODO_COMMUNITY", "uvlhub")
-    app = Flask(__name__)
-    app.config["SITE_NAME"] = "uvlhub"
+    app = zenodo_app(SITE_NAME="uvlhub")
     with app.app_context():
         dataset = _dataset()
         datacite = build_datacite_json(dataset)["data"]["attributes"]
@@ -359,8 +364,10 @@ def test_a_deposit_says_what_the_datacite_record_of_the_hub_says(monkeypatch):
     assert sent["access_right"] == "open"
 
 
-def test_an_anonymous_deposit_names_nobody_as_its_datacite_record(monkeypatch):
-    with Flask(__name__).app_context():
+def test_an_anonymous_deposit_names_nobody_as_its_datacite_record(
+    monkeypatch, zenodo_app
+):
+    with zenodo_app().app_context():
         dataset = _dataset(dataset_anonymous=True)
         datacite = build_datacite_json(dataset)["data"]["attributes"]
         sent = ZenodoProvider().client.metadata_for(deposit_for(dataset))

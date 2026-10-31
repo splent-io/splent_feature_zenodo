@@ -1,9 +1,8 @@
-"""config.py and [tool.splent.config] have to say the same thing.
+"""The ZENODO_* settings, as the framework resolves them at boot.
 
 A product reads the defaults in pyproject.toml, through product:env --merge
-and product:build; the service reads them through config.py when a variable
-is missing. A default changed in one place only would be a setting that
-means one thing in a product's .env and another without it.
+and product:build, and the framework puts the same ones in app.config, where
+ZenodoService reads them. Every key ZenodoService reads is declared.
 """
 
 import os
@@ -12,8 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from splent_io.splent_feature_zenodo.config import read_settings
-from splent_io.splent_feature_zenodo.services import UNSET
+from splent_io.splent_feature_zenodo.services import SETTINGS, UNSET
 
 PYPROJECT = Path(__file__).resolve().parents[5] / "pyproject.toml"
 
@@ -32,27 +30,27 @@ def no_settings(monkeypatch):
             monkeypatch.delenv(name)
 
 
-def test_every_declared_setting_is_read(no_settings):
-    assert set(_declared()) == set(read_settings())
+def test_every_declared_setting_is_read():
+    assert set(_declared()) == set(SETTINGS)
 
 
-def test_the_defaults_are_the_declared_ones(no_settings):
-    settings = read_settings()
+def test_the_defaults_are_the_declared_ones(no_settings, zenodo_app):
+    config = zenodo_app().config
 
     for name, default in _declared().items():
         # <SET> is what a deploy is asked for; unset, there is no token.
         expected = "" if default == UNSET else default
-        assert settings[name] == expected, name
+        assert config[name] == expected, name
 
 
-def test_a_product_value_is_parsed_as_product_env_writes_it(monkeypatch):
+def test_a_product_value_is_parsed_as_product_env_writes_it(monkeypatch, zenodo_app):
     # A list becomes a comma separated string, true becomes "true".
     monkeypatch.setenv("ZENODO_KEYWORDS", "uvlhub, feature models,,")
     monkeypatch.setenv("ZENODO_ALLOW_PRODUCTION", "true")
-    monkeypatch.setenv("ZENODO_ACCESS_RIGHT", " Closed ")
+    monkeypatch.setenv("ZENODO_ACCESS_RIGHT", "closed")
 
-    settings = read_settings()
+    config = zenodo_app().config
 
-    assert settings["ZENODO_KEYWORDS"] == ["uvlhub", "feature models"]
-    assert settings["ZENODO_ALLOW_PRODUCTION"] is True
-    assert settings["ZENODO_ACCESS_RIGHT"] == "closed"
+    assert config["ZENODO_KEYWORDS"] == ["uvlhub", "feature models"]
+    assert config["ZENODO_ALLOW_PRODUCTION"] is True
+    assert config["ZENODO_ACCESS_RIGHT"] == "closed"

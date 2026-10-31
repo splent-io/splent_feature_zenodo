@@ -95,8 +95,10 @@ mocks.
 
 ## Settings
 
-Each one is declared, with its default, in `[tool.splent.config]`, and read
-by `config.py` into `app.config`. A product overrides only those it decides.
+Each one is declared, with its default, in `[tool.splent.config]` and typed
+in `[tool.splent.config_schema]`. The framework resolves them into
+`app.config`, where `ZenodoService` reads them. A product overrides only
+those it decides.
 
 | Setting | Default | What it does |
 |---|---|---|

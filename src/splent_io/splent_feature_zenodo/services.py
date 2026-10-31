@@ -6,7 +6,7 @@ from dataclasses import replace
 from urllib.parse import urlsplit
 
 import requests
-from flask import current_app, has_app_context
+from flask import current_app
 
 from splent_framework.managers.config_manager import resolve_config_name
 
@@ -26,10 +26,24 @@ from splent_io.splent_feature_dataset.publication import (
     ProviderUnavailable,
     ProviderValidationError,
 )
-from splent_io.splent_feature_zenodo.config import read_settings
 
 logger = logging.getLogger(__name__)
 
+
+#: This feature's settings, which [tool.splent.config_schema] declares and
+#: the framework resolves into app.config, typed.
+SETTINGS = (
+    "ZENODO_ACCESS_TOKEN",
+    "ZENODO_API_URL",
+    "ZENODO_ALLOW_PRODUCTION",
+    "ZENODO_CONNECT_TIMEOUT",
+    "ZENODO_READ_TIMEOUT",
+    "ZENODO_UPLOAD_TIMEOUT",
+    "ZENODO_MAX_RETRIES",
+    "ZENODO_KEYWORDS",
+    "ZENODO_COMMUNITY",
+    "ZENODO_ACCESS_RIGHT",
+)
 
 # Mirrors the width of ds_meta_data.dataset_concept_doi.
 CONCEPT_DOI_MAX_LENGTH = 120
@@ -228,14 +242,10 @@ class ZenodoService:
 
     @staticmethod
     def _settings() -> dict:
-        """This feature's settings: app.config inside an app, where
-        inject_config left them and a product may have changed them, and the
-        environment outside one."""
-        settings = read_settings()
-        if has_app_context():
-            config = current_app.config
-            settings.update({key: config[key] for key in settings if key in config})
-        return settings
+        """This feature's settings, as the framework resolved them into
+        app.config: the default, the product's value, then the deployment's."""
+        config = current_app.config
+        return {key: config[key] for key in SETTINGS}
 
     def get_zenodo_url(self):
         """The deposition API: ZENODO_API_URL, else Zenodo in production and

@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 import pytest
 import requests
-from flask import Flask
+from flask import Flask, current_app
+from splent_framework.params.schema import ParamError
 
 from splent_io.splent_feature_zenodo import services
 from splent_io.splent_feature_zenodo.services import (
@@ -34,14 +35,18 @@ SETTINGS = (
 
 
 @pytest.fixture(autouse=True)
-def zenodo_settings(monkeypatch):
+def zenodo_settings(monkeypatch, zenodo_app):
     """A token, the defaults for the rest, and no health answer left by
-    another test."""
+    another test. The test runs in the app the framework resolved them
+    into, and changes a setting in its config, which this yields."""
     monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "secret-token")
     monkeypatch.setenv("SPLENT_ENV", "dev")
     for name in SETTINGS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(ZenodoService, "_health_cache", {})
+    app = zenodo_app()
+    with app.app_context():
+        yield app.config
 
 
 @pytest.fixture(autouse=True)
@@ -143,16 +148,16 @@ def test_the_generic_layer_adds_no_keyword_of_its_own():
     assert ZenodoService().build_metadata(_dataset())["keywords"] == []
 
 
-def test_the_hub_keywords_come_from_configuration(monkeypatch):
-    monkeypatch.setenv("ZENODO_KEYWORDS", "uvlhub, feature models")
+def test_the_hub_keywords_come_from_configuration(zenodo_settings):
+    zenodo_settings["ZENODO_KEYWORDS"] = ["uvlhub", "feature models"]
 
     keywords = ZenodoService().build_metadata(_dataset(tags="uvl"))["keywords"]
 
     assert keywords == ["uvl", "uvlhub", "feature models"]
 
 
-def test_keywords_are_trimmed_without_blanks_or_repeats(monkeypatch):
-    monkeypatch.setenv("ZENODO_KEYWORDS", "uvlhub")
+def test_keywords_are_trimmed_without_blanks_or_repeats(zenodo_settings):
+    zenodo_settings["ZENODO_KEYWORDS"] = ["uvlhub"]
 
     keywords = ZenodoService().build_metadata(
         _dataset(tags=" automotive ,,UVLHub,  linux,automotive, ")
@@ -161,27 +166,30 @@ def test_keywords_are_trimmed_without_blanks_or_repeats(monkeypatch):
     assert keywords == ["automotive", "UVLHub", "linux"]
 
 
-def test_a_community_is_requested_when_configured(monkeypatch):
+def test_a_community_is_requested_when_configured(zenodo_settings):
     assert "communities" not in ZenodoService().build_metadata(_dataset())
 
-    monkeypatch.setenv("ZENODO_COMMUNITY", "uvlhub")
+    zenodo_settings["ZENODO_COMMUNITY"] = "uvlhub"
 
     assert ZenodoService().build_metadata(_dataset())["communities"] == [
         {"identifier": "uvlhub"}
     ]
 
 
-def test_the_access_right_comes_from_configuration(monkeypatch):
-    monkeypatch.setenv("ZENODO_ACCESS_RIGHT", "Closed")
+def test_the_access_right_comes_from_configuration(zenodo_settings):
+    zenodo_settings["ZENODO_ACCESS_RIGHT"] = "closed"
 
     assert ZenodoService().build_metadata(_dataset())["access_right"] == "closed"
 
 
 @pytest.mark.parametrize("access_right", ["embargoed", "restricted", "opne"])
-def test_an_access_right_this_client_cannot_send_is_refused(monkeypatch, access_right):
+def test_an_access_right_this_client_cannot_send_is_refused(
+    zenodo_settings, access_right
+):
     # embargoed and restricted need fields nothing here sends, and a typo
-    # must not quietly become open.
-    monkeypatch.setenv("ZENODO_ACCESS_RIGHT", access_right)
+    # must not quietly become open. The schema refuses them at boot; a
+    # value set past it (a product's config.py) is refused here.
+    zenodo_settings["ZENODO_ACCESS_RIGHT"] = access_right
 
     with pytest.raises(ZenodoConfigurationError, match="ZENODO_ACCESS_RIGHT"):
         ZenodoService().build_metadata(_dataset())
@@ -444,8 +452,10 @@ def test_extract_concept_doi_drops_a_value_that_does_not_fit_the_column():
 
 
 def _site(name):
-    """An app context whose SITE_NAME is ``name``, as the theme sets it."""
+    """An app context whose SITE_NAME is ``name``, as the theme sets it,
+    with the settings of the test's app."""
     app = Flask(__name__)
+    app.config.update(current_app.config)
     app.config["SITE_NAME"] = name
     return app.app_context()
 
@@ -588,8 +598,8 @@ def test_health_is_false_on_a_network_error(mock_request):
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
-def test_health_asks_nothing_without_a_token(mock_request, monkeypatch):
-    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "")
+def test_health_asks_nothing_without_a_token(mock_request, zenodo_settings):
+    zenodo_settings["ZENODO_ACCESS_TOKEN"] = ""
 
     assert ZenodoService().is_configured() is False
     assert ZenodoService().health() is False
@@ -655,10 +665,10 @@ def test_the_upload_has_its_own_timeout(mock_request, tmp_path):
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
-def test_the_timeouts_are_configurable(mock_request, monkeypatch, tmp_path):
-    monkeypatch.setenv("ZENODO_CONNECT_TIMEOUT", "2")
-    monkeypatch.setenv("ZENODO_READ_TIMEOUT", "7.5")
-    monkeypatch.setenv("ZENODO_UPLOAD_TIMEOUT", "300")
+def test_the_timeouts_are_configurable(mock_request, zenodo_settings, tmp_path):
+    zenodo_settings["ZENODO_CONNECT_TIMEOUT"] = 2.0
+    zenodo_settings["ZENODO_READ_TIMEOUT"] = 7.5
+    zenodo_settings["ZENODO_UPLOAD_TIMEOUT"] = 300.0
     mock_request.return_value = _response(201, {"id": 9})
     service = ZenodoService()
 
@@ -670,15 +680,30 @@ def test_the_timeouts_are_configurable(mock_request, monkeypatch, tmp_path):
     assert mock_request.call_args.kwargs["timeout"] == (2, 7.5)
 
 
-def test_a_timeout_that_is_not_a_number_of_seconds_keeps_the_default(monkeypatch):
-    monkeypatch.setenv("ZENODO_READ_TIMEOUT", "never")
-    monkeypatch.setenv("ZENODO_CONNECT_TIMEOUT", "0")
-    monkeypatch.setenv("ZENODO_MAX_RETRIES", "-1")
-
+def test_the_default_timeouts(zenodo_settings):
     service = ZenodoService()
 
     assert service.timeout == (5, 30)
     assert service.max_retries == 2
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("ZENODO_READ_TIMEOUT", "never"),
+        ("ZENODO_CONNECT_TIMEOUT", "0"),
+        ("ZENODO_MAX_RETRIES", "-1"),
+    ],
+)
+def test_a_timeout_that_is_not_a_number_of_seconds_stops_the_start(
+    monkeypatch, zenodo_app, key, value
+):
+    """It used to keep the default with a line in the log; the start now
+    names the key instead."""
+    monkeypatch.setenv(key, value)
+
+    with pytest.raises(ParamError, match=key):
+        zenodo_app()
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
@@ -733,8 +758,8 @@ def test_retries_are_bounded(mock_request, pauses):
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
-def test_the_number_of_retries_is_configurable(mock_request, monkeypatch):
-    monkeypatch.setenv("ZENODO_MAX_RETRIES", "0")
+def test_the_number_of_retries_is_configurable(mock_request, zenodo_settings):
+    zenodo_settings["ZENODO_MAX_RETRIES"] = 0
     mock_request.side_effect = requests.ConnectionError("refused")
 
     with pytest.raises(ZenodoUnavailableError):
@@ -902,8 +927,8 @@ def test_a_latest_draft_without_a_deposition_id_is_a_zenodo_error(mock_request):
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
-def test_nothing_is_sent_without_a_token(mock_request, monkeypatch):
-    monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "")
+def test_nothing_is_sent_without_a_token(mock_request, zenodo_settings):
+    zenodo_settings["ZENODO_ACCESS_TOKEN"] = ""
 
     with pytest.raises(ZenodoConfigurationError):
         ZenodoService().create_new_deposition(_dataset())
@@ -945,12 +970,12 @@ def test_outside_production_the_sandbox_is_the_default(mock_request):
 )
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
 def test_outside_production_the_production_api_is_refused(
-    mock_request, monkeypatch, url
+    mock_request, zenodo_settings, url
 ):
     # A test run once minted three permanent DOIs on production Zenodo.
     # Pointing a laptop, a CI job or a staging server at it has to be a
     # decision, not a URL copied from a production .env.
-    monkeypatch.setenv("ZENODO_API_URL", url)
+    zenodo_settings["ZENODO_API_URL"] = url
     service = ZenodoService()
 
     with pytest.raises(ZenodoConfigurationError, match="ZENODO_ALLOW_PRODUCTION"):
@@ -963,10 +988,10 @@ def test_outside_production_the_production_api_is_refused(
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
 def test_the_production_api_can_be_allowed_outside_production(
-    mock_request, monkeypatch
+    mock_request, zenodo_settings
 ):
-    monkeypatch.setenv("ZENODO_API_URL", "https://zenodo.org/api/deposit/depositions")
-    monkeypatch.setenv("ZENODO_ALLOW_PRODUCTION", "true")
+    zenodo_settings["ZENODO_API_URL"] = "https://zenodo.org/api/deposit/depositions"
+    zenodo_settings["ZENODO_ALLOW_PRODUCTION"] = True
     mock_request.return_value = _response(200, {"id": 9})
 
     assert ZenodoService().get_deposition(9) == {"id": 9}
@@ -991,10 +1016,10 @@ def test_in_production_the_production_api_still_needs_permission(
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
 def test_in_production_the_allowed_default_is_production_zenodo(
-    mock_request, monkeypatch
+    mock_request, monkeypatch, zenodo_settings
 ):
     monkeypatch.setenv("SPLENT_ENV", "prod")
-    monkeypatch.setenv("ZENODO_ALLOW_PRODUCTION", "true")
+    zenodo_settings["ZENODO_ALLOW_PRODUCTION"] = True
     mock_request.return_value = _response(200, {"id": 9})
 
     assert ZenodoService().get_deposition(9) == {"id": 9}
@@ -1002,11 +1027,13 @@ def test_in_production_the_allowed_default_is_production_zenodo(
 
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
-def test_in_production_the_sandbox_needs_no_permission(mock_request, monkeypatch):
+def test_in_production_the_sandbox_needs_no_permission(
+    mock_request, monkeypatch, zenodo_settings
+):
     # What a staging server built as production does instead.
     monkeypatch.setenv("SPLENT_ENV", "prod")
-    monkeypatch.setenv(
-        "ZENODO_API_URL", "https://sandbox.zenodo.org/api/deposit/depositions"
+    zenodo_settings["ZENODO_API_URL"] = (
+        "https://sandbox.zenodo.org/api/deposit/depositions"
     )
     mock_request.return_value = _response(200, {"id": 9})
 
@@ -1014,9 +1041,10 @@ def test_in_production_the_sandbox_needs_no_permission(mock_request, monkeypatch
     assert mock_request.call_args.args[1].startswith("https://sandbox.zenodo.org/")
 
 
-def test_the_placeholder_token_is_no_token(monkeypatch):
+def test_the_placeholder_token_is_no_token(monkeypatch, zenodo_app):
     # [tool.splent.config] says <SET> so a deploy asks for it; in a
     # development .env the placeholder is all there is.
     monkeypatch.setenv("ZENODO_ACCESS_TOKEN", "<SET>")
 
-    assert ZenodoService().is_configured() is False
+    with zenodo_app().app_context():
+        assert ZenodoService().is_configured() is False

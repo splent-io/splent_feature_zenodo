@@ -1,5 +1,7 @@
 import http.client
+import tomllib
 import urllib.request
+from pathlib import Path
 
 import pytest
 import requests.adapters
@@ -64,3 +66,33 @@ def block_outbound_http(request):
         guard.setattr(urllib.request, "urlopen", urlopen)
         guard.setattr(http.client.HTTPConnection, "request", http_request)
         yield
+
+
+PYPROJECT = Path(__file__).resolve().parents[4] / "pyproject.toml"
+
+
+@pytest.fixture
+def zenodo_app():
+    """Build a bare app whose ZENODO_* settings the framework resolved, as
+    at boot, from the defaults and the environment as it is when called.
+    ZenodoService reads them from app.config."""
+    from flask import Flask
+    from splent_framework.params import runtime
+    from splent_framework.params.schema import read_pyproject
+
+    if not PYPROJECT.is_file():
+        pytest.skip("an installed package ships no pyproject.toml")
+    declared = read_pyproject(
+        "splent_feature_zenodo", tomllib.loads(PYPROJECT.read_text())
+    )
+
+    def build(**config):
+        app = Flask("zenodo_test")
+        app.config.update(config)
+        registry = runtime.ParamRegistry()
+        registry.add(declared)
+        app.extensions[runtime.PARAMS_KEY] = registry
+        runtime.resolve_feature(app, "splent_io.splent_feature_zenodo")
+        return app
+
+    return build

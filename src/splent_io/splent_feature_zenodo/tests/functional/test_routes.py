@@ -81,21 +81,23 @@ def test_the_connection_test_writes_nothing_to_zenodo(test_client, monkeypatch):
     assert [call.args[0] for call in mock_request.call_args_list] == ["GET"]
 
 
-def test_the_api_url_follows_the_environment(monkeypatch):
+def test_the_api_url_follows_the_environment(monkeypatch, zenodo_app):
     monkeypatch.delenv("ZENODO_API_URL", raising=False)
     monkeypatch.setenv("SPLENT_ENV", "prod")
-    assert (
-        ZenodoService().get_zenodo_url() == "https://zenodo.org/api/deposit/depositions"
-    )
-    monkeypatch.setenv("SPLENT_ENV", "dev")
-    assert "sandbox.zenodo.org" in ZenodoService().get_zenodo_url()
+    with zenodo_app().app_context():
+        assert ZenodoService().get_zenodo_url() == (
+            "https://zenodo.org/api/deposit/depositions"
+        )
+        monkeypatch.setenv("SPLENT_ENV", "dev")
+        assert "sandbox.zenodo.org" in ZenodoService().get_zenodo_url()
     monkeypatch.setenv("ZENODO_API_URL", "https://example.org/api")
-    assert ZenodoService().get_zenodo_url() == "https://example.org/api"
+    with zenodo_app().app_context():
+        assert ZenodoService().get_zenodo_url() == "https://example.org/api"
 
 
 def test_inside_the_app_the_settings_come_from_its_config(test_client, monkeypatch):
-    # inject_config put them there, and a product's config may have changed
-    # them since: the environment is only the fallback outside an app.
+    # The framework put them there at boot, and a product's config may have
+    # changed them since: the environment is not read again.
     config = test_client.application.config
     monkeypatch.setitem(config, "ZENODO_READ_TIMEOUT", 12)
     monkeypatch.setitem(config, "ZENODO_MAX_RETRIES", 0)
