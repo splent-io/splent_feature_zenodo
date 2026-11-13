@@ -1048,3 +1048,95 @@ def test_the_placeholder_token_is_no_token(monkeypatch, zenodo_app):
 
     with zenodo_app().app_context():
         assert ZenodoService().is_configured() is False
+
+
+# ── A ZENODO_API_URL that is not the deposition API ──────────────────────────
+# UVLHub published nothing for twelve days with https://zenodo.org/api: every
+# POST got a 404, users read "Zenodo could not complete the request" and the
+# log said nothing.
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "https://sandbox.zenodo.org/api",
+        "https://sandbox.zenodo.org/api/",
+        "https://sandbox.zenodo.org",
+        " https://sandbox.zenodo.org/api/deposit/depositions/ ",
+    ],
+)
+def test_a_short_api_url_is_read_as_the_deposition_api(zenodo_settings, written):
+    zenodo_settings["ZENODO_API_URL"] = written
+
+    assert ZenodoService().get_zenodo_url() == (
+        "https://sandbox.zenodo.org/api/deposit/depositions"
+    )
+
+
+def test_any_other_path_is_taken_as_written(zenodo_settings):
+    # A proxy or an InvenioRDM instance may serve the API elsewhere.
+    zenodo_settings["ZENODO_API_URL"] = "https://proxy.example.org/zenodo/deposit"
+
+    assert ZenodoService().get_zenodo_url() == (
+        "https://proxy.example.org/zenodo/deposit"
+    )
+
+
+@pytest.mark.parametrize("status", [404, 405])
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_deposition_list_that_is_not_there_is_a_configuration_error(
+    mock_request, zenodo_settings, caplog, status
+):
+    zenodo_settings["ZENODO_API_URL"] = "https://sandbox.zenodo.org/api/records/deposit"
+    mock_request.return_value = _response(status, None, text="<h1>Not Found</h1>")
+
+    with pytest.raises(ZenodoConfigurationError) as raised:
+        ZenodoService().create_deposition({"title": "t"})
+
+    assert "ZENODO_API_URL is not a deposition API" in str(raised.value)
+    assert raised.value.status_code == status
+    assert "administrators" in raised.value.user_message
+    logged = caplog.text
+    assert "ZENODO_API_URL is not a deposition API" in logged
+    assert "<h1>Not Found</h1>" in logged
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_refusal_is_logged_with_what_zenodo_answered(mock_request, caplog):
+    answer = SimpleNamespace(
+        status_code=400,
+        json=lambda: {"message": "Validation error."},
+        text='{"message":   "Validation error.",\n "errors": []}',
+        reason="",
+        url="https://sandbox.zenodo.org/api/deposit/depositions",
+        request=SimpleNamespace(method="POST"),
+    )
+    mock_request.return_value = answer
+
+    with pytest.raises(ZenodoValidationError):
+        ZenodoService().create_deposition({"title": "t"})
+
+    assert (
+        "POST https://sandbox.zenodo.org/api/deposit/depositions answered 400: "
+        '{"message": "Validation error.", "errors": []}'
+    ) in caplog.text
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_long_answer_is_cut_in_the_log(mock_request, caplog):
+    mock_request.return_value = _response(400, {}, text="x" * 2000)
+
+    with pytest.raises(ZenodoValidationError):
+        ZenodoService().create_deposition({"title": "t"})
+
+    assert "x" * services.LOGGED_BODY_LIMIT + "..." in caplog.text
+    assert "x" * (services.LOGGED_BODY_LIMIT + 1) not in caplog.text
+
+
+@patch("splent_io.splent_feature_zenodo.services.requests.request")
+def test_a_failed_health_check_says_why(mock_request, zenodo_settings, caplog):
+    zenodo_settings["ZENODO_API_URL"] = "https://sandbox.zenodo.org/api/nowhere"
+    mock_request.return_value = _response(404, None, text="Not Found")
+
+    assert ZenodoService().health() is False
+    assert "answered 404, so ZENODO_API_URL is not a deposition API" in caplog.text

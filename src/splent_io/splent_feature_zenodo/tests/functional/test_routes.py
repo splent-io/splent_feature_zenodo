@@ -92,7 +92,9 @@ def test_the_api_url_follows_the_environment(monkeypatch, zenodo_app):
         assert "sandbox.zenodo.org" in ZenodoService().get_zenodo_url()
     monkeypatch.setenv("ZENODO_API_URL", "https://example.org/api")
     with zenodo_app().app_context():
-        assert ZenodoService().get_zenodo_url() == "https://example.org/api"
+        assert ZenodoService().get_zenodo_url() == (
+            "https://example.org/api/deposit/depositions"
+        )
 
 
 def test_inside_the_app_the_settings_come_from_its_config(test_client, monkeypatch):

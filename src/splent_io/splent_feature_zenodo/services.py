@@ -54,6 +54,10 @@ PRODUCTION_HOSTS = frozenset({"zenodo.org", "www.zenodo.org"})
 
 # What a template writes for a value only the deployment can give.
 UNSET = "<SET>"
+# Where the deposition API lives on a Zenodo (or InvenioRDM) host.
+DEPOSITIONS_PATH = "/api/deposit/depositions"
+# How much of an answer Zenodo gave goes into a log line.
+LOGGED_BODY_LIMIT = 300
 
 # The access rights a deposit can take without further fields: embargoed
 # needs an embargo date and restricted access conditions, which nothing here
@@ -80,6 +84,8 @@ RETRY_BACKOFF_SECONDS = 1.0
 # A Retry-After longer than this is not waited for inside a request that a
 # user is waiting on: the error carries it instead.
 RETRY_AFTER_LIMIT_SECONDS = 10
+# What the deposition list answers when ZENODO_API_URL is not one.
+WRONG_ENDPOINT_STATUSES = frozenset({404, 405})
 
 
 class ZenodoError(ProviderError):
@@ -195,6 +201,31 @@ def _retry_after(response) -> float | None:
         return None
 
 
+def deposition_api_url(url: str) -> str:
+    """``url`` as the deposition API: without a trailing slash, and with
+    /api/deposit/depositions added when it stops at the host or at /api.
+
+    ZENODO_API_URL is the endpoint the client POSTs new depositions to. A
+    deployment that wrote https://zenodo.org/api instead got a 404 for every
+    publication, reported to users only as "Zenodo could not complete the
+    request" for twelve days. Any other path is taken as written: a proxy or
+    an InvenioRDM instance may serve the API somewhere else.
+    """
+    url = (url or "").strip().rstrip("/")
+    if not url:
+        return url
+    path = urlsplit(url).path.rstrip("/")
+    if path in ("", "/api"):
+        return url.removesuffix(path) + DEPOSITIONS_PATH
+    return url
+
+
+def _body_summary(response, limit: int = LOGGED_BODY_LIMIT) -> str:
+    """What Zenodo answered, on one line and short enough for a log."""
+    text = " ".join(str(getattr(response, "text", "") or "").split())
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 def _pause(seconds: float) -> None:
     time.sleep(seconds)
 
@@ -252,8 +283,14 @@ class ZenodoService:
         its sandbox anywhere else (SPLENT_ENV, then FLASK_ENV, as the
         framework reads them). Production Zenodo is still refused without
         ZENODO_ALLOW_PRODUCTION (see _refusal)."""
-        explicit = self.settings["ZENODO_API_URL"]
+        explicit = deposition_api_url(self.settings["ZENODO_API_URL"])
         if explicit:
+            if explicit != self.settings["ZENODO_API_URL"]:
+                logger.info(
+                    "[ZENODO] ZENODO_API_URL %r is read as %s",
+                    self.settings["ZENODO_API_URL"],
+                    explicit,
+                )
             return explicit
         return PRODUCTION_API_URL if self._in_production() else SANDBOX_API_URL
 
@@ -403,7 +440,14 @@ class ZenodoService:
         if status in expected:
             return
 
-        logger.warning("[ZENODO] %s: status %s", failure_message, status)
+        logger.warning(
+            "[ZENODO] %s: %s %s answered %s: %s",
+            failure_message,
+            getattr(getattr(response, "request", None), "method", "") or "-",
+            getattr(response, "url", "") or "-",
+            status,
+            _body_summary(response) or "(empty body)",
+        )
         error_payload = self._extract_error_payload(response)
         if status == 429:
             raise ZenodoRateLimitedError(
@@ -423,6 +467,14 @@ class ZenodoService:
         elif status in (400, 422):
             error_class = ZenodoValidationError
         raise error_class(message, status_code=status, details=error_payload)
+
+    def _wrong_endpoint(self, status: int) -> str:
+        """What a 404 or 405 from the deposition list means."""
+        return (
+            f"{self.ZENODO_API_URL} answered {status}, so ZENODO_API_URL "
+            "is not a deposition API. It should end in /api/deposit/depositions, "
+            f"as {PRODUCTION_API_URL} or {SANDBOX_API_URL} do."
+        )
 
     def is_configured(self) -> bool:
         """Whether the hub may talk to Zenodo: it has a token, and an API it
@@ -454,11 +506,19 @@ class ZenodoService:
                 headers=self.headers,
                 retry=False,
             )
-            healthy = response.status_code == 200
-        except ZenodoError:
+            status = response.status_code
+            healthy = status == 200
+            if status in WRONG_ENDPOINT_STATUSES:
+                reason = self._wrong_endpoint(status)
+            elif not healthy:
+                reason = f"status {status}: {_body_summary(response) or '(empty body)'}"
+        except ZenodoError as exc:
             healthy = False
+            reason = str(exc)
         if not healthy:
-            logger.warning("[ZENODO] Health check failed for %s", self.ZENODO_API_URL)
+            logger.warning(
+                "[ZENODO] Health check failed for %s: %s", self.ZENODO_API_URL, reason
+            )
         self._health_cache[key] = (now, healthy)
         return healthy
 
@@ -594,13 +654,29 @@ class ZenodoService:
 
     def create_deposition(self, metadata: dict) -> dict:
         """Create a draft deposition holding ``metadata``, and answer it as
-        Zenodo returns it, with its id. Never sent twice (a POST)."""
+        Zenodo returns it, with its id. Never sent twice (a POST).
+
+        A 404 or a 405 here is not Zenodo failing: the address it was sent to
+        is not a deposition API, and that is the deployment's to fix.
+        """
         response = self._request(
             "POST",
             self.ZENODO_API_URL,
             json={"metadata": metadata},
             headers=self.headers,
         )
+        if response.status_code in WRONG_ENDPOINT_STATUSES:
+            message = self._wrong_endpoint(response.status_code)
+            logger.error(
+                "[ZENODO] Failed to create deposition: %s Zenodo said: %s",
+                message,
+                _body_summary(response) or "(empty body)",
+            )
+            raise ZenodoConfigurationError(
+                message,
+                status_code=response.status_code,
+                details=self._extract_error_payload(response),
+            )
         self._raise_for_zenodo_response(
             response,
             expected_status=201,
