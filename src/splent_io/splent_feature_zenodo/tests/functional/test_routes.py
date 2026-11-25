@@ -64,7 +64,7 @@ def test_connection_test_without_a_token_asks_nothing(test_client, monkeypatch):
 
 
 def test_the_connection_test_writes_nothing_to_zenodo(test_client, monkeypatch):
-    # uvlhub's version created, filled and deleted a real deposition with the
+    # An earlier check created, filled and deleted a real deposition with the
     # hub's token each time the retry dialog opened.
     monkeypatch.setitem(
         test_client.application.config, "ZENODO_ACCESS_TOKEN", "secret-token"

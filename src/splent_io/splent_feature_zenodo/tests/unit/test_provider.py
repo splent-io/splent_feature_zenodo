@@ -326,9 +326,9 @@ def test_a_deposit_says_what_the_datacite_record_of_the_hub_says(
     """The same source as the FAIR metadata, field by field. Zenodo adds
     what is its own (its keywords, community and access right), and is sent
     the article only by its DOI."""
-    monkeypatch.setenv("ZENODO_KEYWORDS", "uvlhub")
-    monkeypatch.setenv("ZENODO_COMMUNITY", "uvlhub")
-    app = zenodo_app(SITE_NAME="uvlhub")
+    monkeypatch.setenv("ZENODO_KEYWORDS", "acmehub")
+    monkeypatch.setenv("ZENODO_COMMUNITY", "acmehub")
+    app = zenodo_app(SITE_NAME="acmehub")
     with app.app_context():
         dataset = _dataset()
         datacite = build_datacite_json(dataset)["data"]["attributes"]
@@ -349,7 +349,7 @@ def test_a_deposit_says_what_the_datacite_record_of_the_hub_says(
     )
     subjects = [subject["subject"] for subject in datacite["subjects"]]
     assert subjects == ["cars", "Linux"]
-    assert sent["keywords"] == [*subjects, "uvlhub"]
+    assert sent["keywords"] == [*subjects, "acmehub"]
     assert sent["license"].lower() == datacite["rightsList"][0]["rightsIdentifier"]
     assert sent["upload_type"] == datacite["types"]["resourceTypeGeneral"].lower()
     assert sent["version"] == datacite["version"] == "2"
@@ -360,7 +360,7 @@ def test_a_deposit_says_what_the_datacite_record_of_the_hub_says(
     ]
     assert [item["identifier"] for item in sent["related_identifiers"]] == supplements
     assert sent["related_identifiers"][0]["relation"] == "isSupplementTo"
-    assert sent["communities"] == [{"identifier": "uvlhub"}]
+    assert sent["communities"] == [{"identifier": "acmehub"}]
     assert sent["access_right"] == "open"
 
 

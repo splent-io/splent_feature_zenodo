@@ -485,7 +485,7 @@ class ZenodoService:
         """Whether Zenodo answers and accepts the hub's token, read only.
 
         One GET of the deposition list, a page of one, so checking never
-        writes to the account: uvlhub's check created and deleted a real
+        writes to the account: an earlier check created and deleted a real
         deposition each time a user opened the retry dialog. The answer is
         reused for HEALTH_TTL_SECONDS.
         """
@@ -983,10 +983,10 @@ class ZenodoService:
         """Delete every file on a draft (clears the files copied from the previous version).
 
         Fails, with a ZenodoError, when the files cannot be listed or one of
-        them cannot be deleted. uvlhub logged it and went on, and the draft
-        was then published with the previous version's file next to the new
-        one, under a DOI nobody can correct, or refused because the file name
-        was taken. A file already gone (404) counts as deleted: a DELETE is
+        them cannot be deleted. Logging it and going on published the draft
+        with the previous version's file next to the new one, under a DOI
+        nobody can correct, or had it refused because the file name was
+        taken. A file already gone (404) counts as deleted: a DELETE is
         sent again after a failed connection, and the first one may have
         arrived.
         """

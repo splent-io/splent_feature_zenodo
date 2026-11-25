@@ -121,8 +121,8 @@ together, or under its own community, says so in its own
 `[tool.splent.config]`:
 
 ```toml
-SITE_NAME = "uvlhub"
-ZENODO_KEYWORDS = ["uvlhub"]
+SITE_NAME = "acmehub"
+ZENODO_KEYWORDS = ["acmehub"]
 ```
 
 ## What a deposit says

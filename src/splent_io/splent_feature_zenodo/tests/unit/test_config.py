@@ -45,12 +45,12 @@ def test_the_defaults_are_the_declared_ones(no_settings, zenodo_app):
 
 def test_a_product_value_is_parsed_as_product_env_writes_it(monkeypatch, zenodo_app):
     # A list becomes a comma separated string, true becomes "true".
-    monkeypatch.setenv("ZENODO_KEYWORDS", "uvlhub, feature models,,")
+    monkeypatch.setenv("ZENODO_KEYWORDS", "acmehub, feature models,,")
     monkeypatch.setenv("ZENODO_ALLOW_PRODUCTION", "true")
     monkeypatch.setenv("ZENODO_ACCESS_RIGHT", "closed")
 
     config = zenodo_app().config
 
-    assert config["ZENODO_KEYWORDS"] == ["uvlhub", "feature models"]
+    assert config["ZENODO_KEYWORDS"] == ["acmehub", "feature models"]
     assert config["ZENODO_ALLOW_PRODUCTION"] is True
     assert config["ZENODO_ACCESS_RIGHT"] == "closed"

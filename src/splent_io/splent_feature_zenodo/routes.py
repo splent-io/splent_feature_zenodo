@@ -11,8 +11,8 @@ from splent_io.splent_feature_zenodo import zenodo_bp
 def zenodo_test():
     """Whether Zenodo can be reached right now, for the retry dialog of
     "My datasets". Read only and cached (ZenodoService.health), so any
-    signed-in user may ask: uvlhub created and deleted a real deposition
-    here on every call.
+    signed-in user may ask: an earlier check created and deleted a real
+    deposition here on every call.
 
     The service comes from the locator, so a feature that refines it is the
     one asked.

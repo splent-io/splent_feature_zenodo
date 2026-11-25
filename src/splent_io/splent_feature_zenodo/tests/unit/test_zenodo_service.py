@@ -1,4 +1,4 @@
-"""Ported from uvlhub's zenodo unit tests."""
+"""ZenodoService against a mocked Zenodo API."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -58,7 +58,7 @@ def pauses(monkeypatch):
 
 
 def _dataset(authors=None, tags=None, pub_type_value="article", publication_doi=None):
-    # The values PublicationType really has (dataset/models.py); uvlhub's
+    # The values PublicationType really has (dataset/models.py); an earlier
     # test used "none", which it lost, and hid that every deposit went out
     # as a publication.
     publication_type = SimpleNamespace(value=pub_type_value) if pub_type_value else None
@@ -144,35 +144,36 @@ def test_only_a_doi_becomes_a_related_identifier(publication_doi):
 
 
 def test_the_generic_layer_adds_no_keyword_of_its_own():
-    # uvlhub tagged every record "uvlhub", and so did any hub built on it.
+    # A hub's own name once tagged every record, and so did any hub built on
+    # its code: the keyword is the product's to set.
     assert ZenodoService().build_metadata(_dataset())["keywords"] == []
 
 
 def test_the_hub_keywords_come_from_configuration(zenodo_settings):
-    zenodo_settings["ZENODO_KEYWORDS"] = ["uvlhub", "feature models"]
+    zenodo_settings["ZENODO_KEYWORDS"] = ["acmehub", "feature models"]
 
     keywords = ZenodoService().build_metadata(_dataset(tags="uvl"))["keywords"]
 
-    assert keywords == ["uvl", "uvlhub", "feature models"]
+    assert keywords == ["uvl", "acmehub", "feature models"]
 
 
 def test_keywords_are_trimmed_without_blanks_or_repeats(zenodo_settings):
-    zenodo_settings["ZENODO_KEYWORDS"] = ["uvlhub"]
+    zenodo_settings["ZENODO_KEYWORDS"] = ["acmehub"]
 
     keywords = ZenodoService().build_metadata(
-        _dataset(tags=" automotive ,,UVLHub,  linux,automotive, ")
+        _dataset(tags=" automotive ,,AcmeHub,  linux,automotive, ")
     )["keywords"]
 
-    assert keywords == ["automotive", "UVLHub", "linux"]
+    assert keywords == ["automotive", "AcmeHub", "linux"]
 
 
 def test_a_community_is_requested_when_configured(zenodo_settings):
     assert "communities" not in ZenodoService().build_metadata(_dataset())
 
-    zenodo_settings["ZENODO_COMMUNITY"] = "uvlhub"
+    zenodo_settings["ZENODO_COMMUNITY"] = "acmehub"
 
     assert ZenodoService().build_metadata(_dataset())["communities"] == [
-        {"identifier": "uvlhub"}
+        {"identifier": "acmehub"}
     ]
 
 
@@ -348,8 +349,8 @@ def test_a_file_already_gone_counts_as_deleted(mock_request):
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
 def test_a_file_that_cannot_be_deleted_stops_the_new_version(mock_request):
-    # uvlhub logged it and went on, and the new version was published with
-    # the previous version's file next to the new one.
+    # Logging it and going on published the new version with the previous
+    # version's file next to the new one.
     mock_request.side_effect = [
         _response(200, [{"id": "a"}, {"id": "b"}]),
         _response(403, {"message": "forbidden"}),
@@ -470,11 +471,11 @@ def test_build_metadata_records_the_publishing_account_when_it_came_from_the_api
     )
     dataset.ds_meta_data.api_publisher_user_id = 42
 
-    with _site("uvlhub"):
+    with _site("acmehub"):
         notes = ZenodoService().build_metadata(dataset)["notes"]
 
-    assert "uvlhub account 42" in notes
-    assert "not verified by uvlhub" in notes
+    assert "acmehub account 42" in notes
+    assert "not verified by acmehub" in notes
 
 
 def test_the_provenance_note_names_no_product_without_a_site_name():
@@ -484,7 +485,7 @@ def test_the_provenance_note_names_no_product_without_a_site_name():
     notes = ZenodoService().build_metadata(dataset)["notes"]
 
     assert notes.startswith("Published through the hub's API by account 42.")
-    assert "uvlhub" not in notes
+    assert "acmehub" not in notes
 
 
 def test_an_anonymous_record_carries_no_provenance_note():
@@ -495,7 +496,7 @@ def test_an_anonymous_record_carries_no_provenance_note():
     )
     dataset.ds_meta_data.api_publisher_user_id = 42
 
-    with _site("uvlhub"):
+    with _site("acmehub"):
         metadata = ZenodoService().build_metadata(dataset, anonymous=True)
 
     assert "notes" not in metadata
@@ -511,7 +512,7 @@ def test_an_anonymous_dataset_is_deposited_anonymously_whatever_the_caller_says(
     dataset.ds_meta_data.api_publisher_user_id = 42
     dataset.is_anonymous = lambda: True
 
-    with _site("uvlhub"):
+    with _site("acmehub"):
         metadata = ZenodoService().build_metadata(dataset, anonymous=False)
 
     assert metadata["creators"] == [{"name": "Anonymous"}]
@@ -541,7 +542,7 @@ def test_build_metadata_adds_no_provenance_note_for_a_web_upload():
 
 @patch("splent_io.splent_feature_zenodo.services.requests.request")
 def test_the_token_travels_in_a_bearer_header_and_never_in_the_url(mock_request):
-    # A URL ends up in exception messages and proxy logs; with uvlhub's
+    # A URL ends up in exception messages and proxy logs; with an
     # ?access_token= it carried a credential that edits every record.
     mock_request.return_value = _response(200, {"id": 9, "doi": "10.5072/zenodo.9"})
 
@@ -1051,7 +1052,7 @@ def test_the_placeholder_token_is_no_token(monkeypatch, zenodo_app):
 
 
 # ── A ZENODO_API_URL that is not the deposition API ──────────────────────────
-# UVLHub published nothing for twelve days with https://zenodo.org/api: every
+# A hub published nothing for twelve days with https://zenodo.org/api: every
 # POST got a 404, users read "Zenodo could not complete the request" and the
 # log said nothing.
 

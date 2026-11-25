@@ -89,7 +89,7 @@ ZENODO_MAX_RETRIES = 2
 ZENODO_KEYWORDS = []
 # The identifier of a Zenodo community each deposit asks to join, such as
 # the hub's own. The community's curators accept or decline each request.
-# Empty asks to join none (D22: whether uvlhub has one is its owner's call).
+# Empty asks to join none (D22: whether a hub has one is its owner's call).
 ZENODO_COMMUNITY = ""
 # open, or closed for records whose files only their owner sees on Zenodo.
 ZENODO_ACCESS_RIGHT = "open"
